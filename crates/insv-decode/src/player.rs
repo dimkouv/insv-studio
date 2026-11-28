@@ -17,7 +17,7 @@ use std::{
 
 use insv::{Insv, mp4::Track};
 
-use crate::{Decoder, Error, Frame, Result};
+use crate::{Decoder, Error, Frame, Resolution, Result};
 
 /// What becomes of a submitted frame.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +43,8 @@ pub struct DecodedFrame {
     pub generation: u64,
     pub index: usize,
     pub lenses: [Frame; 2],
+    /// The size the lenses came out at.
+    pub resolution: Resolution,
     /// Wall time spent decoding this frame pair (and any seek pre-roll).
     pub decode_time: Duration,
 }
@@ -50,6 +52,7 @@ pub struct DecodedFrame {
 enum Command {
     Seek { index: usize, generation: u64 },
     Play(bool),
+    PlaybackResolution(Resolution),
 }
 
 pub struct Player {
@@ -108,6 +111,12 @@ impl Player {
 
     pub fn set_playing(&self, playing: bool) {
         let _ = self.commands.send(Command::Play(playing));
+    }
+
+    /// The resolution of frames output while playing (full by default).
+    /// Frames output while paused, such as after a seek, are full size.
+    pub fn set_playback_resolution(&self, resolution: Resolution) {
+        let _ = self.commands.send(Command::PlaybackResolution(resolution));
     }
 
     /// While playing, frames before `index` are decoded (they're needed as
@@ -172,7 +181,7 @@ impl DecodeLoop {
     fn run(mut self) {
         let count = self.tracks.iter().map(|t| t.samples.len()).min().unwrap_or(0);
         let (mut next, mut target, mut generation) = (0usize, 0usize, 0u64);
-        let mut playing = false;
+        let (mut playing, mut playback) = (false, Resolution::Full);
         // Whether a frame should be produced even while paused (after a seek).
         let mut pending_seek = false;
         // Submitted frames: (index, output, submitted at).
@@ -214,6 +223,10 @@ impl DecodeLoop {
                 }
                 Some(Command::Play(p)) => {
                     playing = p;
+                    continue;
+                }
+                Some(Command::PlaybackResolution(r)) => {
+                    playback = r;
                     continue;
                 }
                 None => {}
@@ -262,7 +275,11 @@ impl DecodeLoop {
                 Out::Shown => {}
             }
             pending_seek = false;
-            let frame = self.collect(index).map(|lenses| DecodedFrame { generation, index, lenses, decode_time: submitted.elapsed() });
+            let frame = self.collect(index, if playing { playback } else { Resolution::Full }).map(|lenses| {
+                let full = lenses[0].plane_size(0).0 >= self.tracks[0].width as usize;
+                let resolution = if full { Resolution::Full } else { Resolution::Half };
+                DecodedFrame { generation, index, lenses, resolution, decode_time: submitted.elapsed() }
+            });
             if self.frames.send(frame).is_err() {
                 return;
             }
@@ -280,8 +297,10 @@ impl DecodeLoop {
         Ok(())
     }
 
+    /// Collects frame `i` of both lenses. VideoToolbox's frames reach the GPU
+    /// without copies, so they're never scaled.
     #[cfg(target_os = "macos")]
-    fn collect(&mut self, i: usize) -> Result<[Frame; 2]> {
+    fn collect(&mut self, i: usize, _: Resolution) -> Result<[Frame; 2]> {
         Ok([self.decoders[0].wait(i)?, self.decoders[1].wait(i)?])
     }
 
@@ -305,15 +324,16 @@ impl DecodeLoop {
         })
     }
 
+    /// Collects frame `i` of both lenses at `resolution`.
     #[cfg(not(target_os = "macos"))]
-    fn collect(&mut self, i: usize) -> Result<[Frame; 2]> {
+    fn collect(&mut self, i: usize, resolution: Resolution) -> Result<[Frame; 2]> {
         let [d0, d1] = &mut self.decoders;
         if d0.backend() == crate::Backend::Vaapi {
-            return Ok([d0.wait(i)?, d1.wait(i)?]);
+            return Ok([d0.wait(i, resolution)?, d1.wait(i, resolution)?]);
         }
         std::thread::scope(|scope| {
-            let other = scope.spawn(|| d1.wait(i));
-            let first = d0.wait(i);
+            let other = scope.spawn(|| d1.wait(i, resolution));
+            let first = d0.wait(i, resolution);
             Ok([first?, other.join().expect("decode thread panicked")?])
         })
     }

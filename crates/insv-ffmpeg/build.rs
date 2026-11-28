@@ -3,7 +3,10 @@
 
 use std::{env, path::PathBuf};
 
-const LIBS: [(&str, &str); 4] = [("libavcodec", "59"), ("libavformat", "59"), ("libavutil", "57"), ("libswresample", "4")];
+/// The libraries and their minimum versions. libva (VA-API 1.3: colour
+/// properties for video processing) is used directly to scale frames on the
+/// GPU; FFmpeg's VAAPI support needs it anyway.
+const LIBS: [(&str, &str); 5] = [("libavcodec", "59"), ("libavformat", "59"), ("libavutil", "57"), ("libswresample", "4"), ("libva", "1.3")];
 
 fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
@@ -22,8 +25,11 @@ fn main() {
         .header("wrapper.h")
         .clang_args(include.iter().map(|p| format!("-I{}", p.display())))
         .allowlist_function("(av|avcodec|avformat|swr|av_hwdevice|av_hwframe|av_buffer)_.*")
-        .allowlist_type("AV.*")
-        .allowlist_var("(AV|FF)_.*|LIBAV.*")
+        .allowlist_function(
+            "va(CreateConfig|DestroyConfig|CreateContext|DestroyContext|CreateBuffer|DestroyBuffer|BeginPicture|RenderPicture|EndPicture)",
+        )
+        .allowlist_type("AV.*|VAProcPipelineParameterBuffer")
+        .allowlist_var("(AV|FF)_.*|LIBAV.*|VA_(STATUS_SUCCESS|PROGRESSIVE|FILTER_SCALING_.*|SOURCE_RANGE_.*)")
         // Newtype enums: C may hand back values this build doesn't know.
         .default_enum_style(bindgen::EnumVariation::NewType { is_bitfield: false, is_global: false })
         .prepend_enum_name(false)

@@ -389,6 +389,34 @@ pub fn vaapi_device() -> Option<&'static BufferRef> {
         .as_ref()
 }
 
+/// The VA-API display behind a VAAPI device from [`vaapi_device`].
+pub fn vaapi_display(device: &BufferRef) -> sys::VADisplay {
+    // SAFETY: a VAAPI device context's `hwctx` is an AVVAAPIDeviceContext.
+    unsafe {
+        let device = &*((*device.as_ptr()).data as *const sys::AVHWDeviceContext);
+        (*(device.hwctx as *const sys::AVVAAPIDeviceContext)).display
+    }
+}
+
+/// A pool of `width × height` VAAPI NV12 surfaces on `device`, `count` of
+/// them made up front (0: as many as are needed).
+pub fn vaapi_surfaces(device: &BufferRef, width: c_int, height: c_int, count: c_int) -> Result<BufferRef> {
+    // SAFETY: allocates and initialises a frames context on the device; the
+    // reference is owned by the returned BufferRef.
+    unsafe {
+        let frames =
+            BufferRef::from_raw(sys::av_hwframe_ctx_alloc(device.as_ptr())).ok_or_else(|| Error::other("av_hwframe_ctx_alloc", "out of memory"))?;
+        let fc = &mut *((*frames.as_ptr()).data as *mut sys::AVHWFramesContext);
+        fc.format = sys::AVPixelFormat::AV_PIX_FMT_VAAPI;
+        fc.sw_format = sys::AVPixelFormat::AV_PIX_FMT_NV12;
+        fc.width = width;
+        fc.height = height;
+        fc.initial_pool_size = count;
+        check("av_hwframe_ctx_init", sys::av_hwframe_ctx_init(frames.as_ptr()))?;
+        Ok(frames)
+    }
+}
+
 /// Number of CPU threads to give a software codec.
 pub fn cpu_threads() -> c_int {
     std::thread::available_parallelism().map_or(4, |n| n.get()).min(16) as c_int

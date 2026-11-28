@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use insv::Insv;
-use insv_decode::{DecodedFrame, Player};
+use insv_decode::{DecodedFrame, Player, Resolution};
 use insv_export::Layout;
 
 /// Frames of decoding latency: while playing, frames before the one on
@@ -35,12 +35,26 @@ pub struct Pumped {
 }
 
 impl Lane {
-    pub fn new(file: Arc<Insv>) -> insv_decode::Result<Self> {
-        Ok(Self { player: Player::new(file)?, current: None, pending: None, upload: None, awaiting_seek: true, clip: None })
+    /// A lane playing at `playback` resolution (see [`Player::set_playback_resolution`]).
+    pub fn new(file: Arc<Insv>, playback: Resolution) -> insv_decode::Result<Self> {
+        let player = Player::new(file)?;
+        player.set_playback_resolution(playback);
+        Ok(Self { player, current: None, pending: None, upload: None, awaiting_seek: true, clip: None })
     }
 
     pub fn index(&self) -> Option<usize> {
         self.current.as_ref().map(|c| c.index)
+    }
+
+    /// Once playback stops, decodes the frame on screen again at full
+    /// resolution (frames shown while playing may be smaller).
+    pub fn sharpen(&mut self) {
+        if let Some(frame) = &self.current
+            && frame.resolution != Resolution::Full
+            && !self.awaiting_seek
+        {
+            self.seek(frame.index);
+        }
     }
 
     pub fn seek(&mut self, index: usize) {
@@ -140,7 +154,7 @@ mod tests {
         let Ok(file) = Insv::open(path) else { return };
         let file = Arc::new(file);
         let layout = Layout::new(&[30..90, 300..360, 600..660], Transition::Crossfade, 15);
-        let mut lanes = vec![Lane::new(file.clone()).unwrap(), Lane::new(file).unwrap()];
+        let mut lanes = vec![Lane::new(file.clone(), Resolution::Half).unwrap(), Lane::new(file, Resolution::Half).unwrap()];
         // Playback starts once the first frame is on screen (as the viewer
         // holds the sound until then).
         while lanes[0].index().is_none() {

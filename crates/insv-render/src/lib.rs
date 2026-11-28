@@ -273,9 +273,10 @@ pub struct Stabilizer {
 
 impl Stabilizer {
     pub fn new(file: &Insv, fps: f64) -> insv::Result<Option<Self>> {
+        use rayon::prelude::*;
         Ok(Motion::from_insv(file)?.map(|motion| {
             let levels = Smoothing::ALL
-                .iter()
+                .par_iter()
                 .map(|s| {
                     let sigma = s.sigma_s() * fps;
                     (motion.smoothed_heading(sigma), motion.smoothed_orientation(sigma))
@@ -332,10 +333,12 @@ impl Scene {
         self.lenses = lens_uniforms(&self.calibration, fit);
     }
 
-    /// Scene with the seam calibrated from the footage (takes ~0.5 s).
+    /// Scene with the seam calibrated from the footage (a few tenths of a
+    /// second, alongside reading the motion data).
     pub fn calibrated(file: &Arc<Insv>) -> anyhow::Result<Self> {
-        let mut scene = Self::new(file)?;
-        if let Some(fit) = calibrate::fit(file)? {
+        let (scene, fit) = rayon::join(|| Self::new(file), || calibrate::fit(file));
+        let mut scene = scene?;
+        if let Some(fit) = fit? {
             scene.set_seam_fit(&fit);
         }
         Ok(scene)
@@ -383,21 +386,7 @@ impl Gpu {
         let shader =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view"), source: wgpu::ShaderSource::Wgsl(source.into()) });
 
-        let texture = |label, format, size: u32| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        };
-        let textures = std::array::from_fn(|_| {
-            [texture("luma", wgpu::TextureFormat::R8Unorm, size), texture("chroma", wgpu::TextureFormat::Rg8Unorm, size / 2)]
-        });
+        let textures = std::array::from_fn(|_| Self::lens_textures(device, (size, size)));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -499,6 +488,26 @@ impl Gpu {
         }
     }
 
+    /// Copy-path textures for a lens image of `(width, height)`: luma and chroma.
+    fn lens_textures(device: &wgpu::Device, (width, height): (u32, u32)) -> [wgpu::Texture; 2] {
+        let texture = |label, format, width, height| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        [
+            texture("luma", wgpu::TextureFormat::R8Unorm, width, height),
+            texture("chroma", wgpu::TextureFormat::Rg8Unorm, width.div_ceil(2), height.div_ceil(2)),
+        ]
+    }
+
     fn bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -546,7 +555,8 @@ impl Gpu {
     }
 
     /// Makes `frame` the source for subsequent draws: imported without
-    /// copying when possible, otherwise uploaded into the copy textures.
+    /// copying when possible, otherwise uploaded into the copy textures
+    /// (resized to it: frames can be full or preview size).
     pub fn set_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: Arc<DecodedFrame>) {
         self.frame = frame.index;
         let imported: Option<Vec<[wgpu::Texture; 2]>> = frame.lenses.iter().map(|lens| zero_copy::import(device, lens)).collect();
@@ -561,14 +571,21 @@ impl Gpu {
                 }
             }
             None => {
-                self.upload(queue, &frame);
+                self.upload(device, queue, &frame);
                 self.active = None;
             }
         }
     }
 
-    fn upload(&self, queue: &wgpu::Queue, frame: &DecodedFrame) {
-        for (lens, textures) in frame.lenses.iter().zip(&self.textures) {
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &DecodedFrame) {
+        let mut resized = false;
+        for (lens, textures) in frame.lenses.iter().zip(&mut self.textures) {
+            let (width, height) = lens.plane_size(0);
+            let size = (width as u32, height as u32);
+            if (textures[0].width(), textures[0].height()) != size {
+                *textures = Self::lens_textures(device, size);
+                resized = true;
+            }
             let locked = lens.lock();
             for (texture, plane) in textures.iter().zip(&locked.planes) {
                 queue.write_texture(
@@ -579,13 +596,12 @@ impl Gpu {
                         bytes_per_row: Some(plane.bytes_per_row as u32),
                         rows_per_image: Some(plane.height as u32),
                     },
-                    wgpu::Extent3d {
-                        width: (plane.width as u32).min(texture.width()),
-                        height: (plane.height as u32).min(texture.height()),
-                        depth_or_array_layers: 1,
-                    },
+                    texture.size(),
                 );
             }
+        }
+        if resized {
+            self.copy_bind_group = Self::bind_group(device, &self.layout, &self.uniforms, &self.sampler, &self.textures, &self.analysis);
         }
     }
 }

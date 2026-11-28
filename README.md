@@ -62,7 +62,7 @@ With the AppImage alone, run it as `./INSV_Studio-*.AppImage insv …`.
 
 ## Troubleshooting
 
-- **Playback stutters**: check that `vainfo` lists `VAProfileHEVCMain`. On computers with two GPUs, choose one with `INSV_VAAPI_DEVICE=/dev/dri/renderD129`.
+- **Playback stutters**: check that `vainfo` lists `VAProfileHEVCMain`, and that View → Playback is set to Half (the default). On computers with two GPUs, choose one with `INSV_VAAPI_DEVICE=/dev/dri/renderD129`.
 - **The AppImage doesn't start**: it needs FUSE (the `fuse3` package). Without it, run it with `--appimage-extract-and-run`.
 - **A recording won't open**: INSV Studio needs the camera's original `.insv` files. Recordings cut short (battery, card removed) and unfinished copies can't be opened; the error message says which.
 - Don't remove the memory card while one of its recordings is open: the app will crash.

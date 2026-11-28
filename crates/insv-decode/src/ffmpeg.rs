@@ -1,20 +1,22 @@
 //! HEVC decoding through FFmpeg: VAAPI hardware decoding when a driver is
-//! available (surfaces downloaded to NV12 in system memory), otherwise
-//! software decoding with slice/WPP threading. Both keep zero output
-//! latency for the camera's B-frame-less streams, so a submitted frame can
-//! be collected right away, as with VideoToolbox.
+//! available (surfaces downloaded to NV12 in system memory, halved by the GPU
+//! first for a half-resolution preview), otherwise software decoding with
+//! slice/WPP threading. Both keep zero output latency for the camera's
+//! B-frame-less streams, so a submitted frame can be collected right away,
+//! as with VideoToolbox.
 
 use std::{
     collections::BTreeMap,
     ffi::c_int,
     marker::PhantomData,
     ptr::{self, NonNull},
+    slice,
 };
 
 use insv::mp4::HevcConfig;
-use insv_ffmpeg::{self as ff, CodecContext, EAGAIN, EOF, Error as FfError, INVALIDDATA, Packet, check, nal, sys};
+use insv_ffmpeg::{self as ff, BufferRef, CodecContext, EAGAIN, EOF, Error as FfError, INVALIDDATA, Packet, check, nal, sys};
 
-use crate::{Error, Plane, Result};
+use crate::{Error, Plane, Resolution, Result};
 
 /// How frames are being decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +144,154 @@ fn download_mapped(src: &ff::Frame, dst: &mut ff::Frame) -> bool {
     true
 }
 
+/// `VA_INVALID_ID`.
+const VA_INVALID: u32 = u32::MAX;
+
+fn va(what: &'static str, status: sys::VAStatus) -> Result<()> {
+    if status == sys::VA_STATUS_SUCCESS as sys::VAStatus { Ok(()) } else { Err(FfError::other(what, format!("VA-API status {status}")).into()) }
+}
+
+fn surface_id(frame: &ff::Frame) -> sys::VASurfaceID {
+    // A VAAPI frame carries its surface ID in place of the fourth plane pointer.
+    frame.data[3] as usize as sys::VASurfaceID
+}
+
+/// Halves VAAPI surfaces on the GPU (VA-API video processing), so that
+/// downloading a frame copies a quarter of the pixels.
+struct Scaler {
+    display: sys::VADisplay,
+    config: sys::VAConfigID,
+    context: sys::VAContextID,
+    /// Where the halved frames go.
+    surfaces: BufferRef,
+    /// Size of the frames it halves.
+    source: (c_int, c_int),
+}
+
+// SAFETY: VA-API calls on one display are thread-safe; each scaler's
+// context is only used by the decoder that owns it.
+unsafe impl Send for Scaler {}
+
+impl Scaler {
+    fn halving(device: &BufferRef, (width, height): (c_int, c_int)) -> Result<Self> {
+        let (w, h) = (width / 2, height / 2);
+        let mut scaler = Self {
+            display: ff::vaapi_display(device),
+            config: VA_INVALID,
+            context: VA_INVALID,
+            surfaces: ff::vaapi_surfaces(device, w, h, 0)?,
+            source: (width, height),
+        };
+        // SAFETY: a valid display and out-pointers; `Drop` releases what was made.
+        unsafe {
+            let (profile, entrypoint) = (sys::VAProfile::VAProfileNone, sys::VAEntrypoint::VAEntrypointVideoProc);
+            va("vaCreateConfig", sys::vaCreateConfig(scaler.display, profile, entrypoint, ptr::null_mut(), 0, &mut scaler.config))?;
+            let progressive = sys::VA_PROGRESSIVE as c_int;
+            va("vaCreateContext", sys::vaCreateContext(scaler.display, scaler.config, w, h, progressive, ptr::null_mut(), 0, &mut scaler.context))?;
+        }
+        Ok(scaler)
+    }
+
+    /// A halved copy of the surface `src`.
+    fn scale(&self, src: &ff::Frame) -> Result<ff::Frame> {
+        let mut dst = ff::Frame::new();
+        // SAFETY: takes a surface from our pool into `dst`.
+        check("av_hwframe_get_buffer", unsafe { sys::av_hwframe_get_buffer(self.surfaces.as_ptr(), dst.as_mut_ptr(), 0) })?;
+        let region = |f: &ff::Frame| sys::VARectangle { x: 0, y: 0, width: f.width as u16, height: f.height as u16 };
+        let (from, to) = (region(src), region(&dst));
+        // Same colours in and out: only the size changes.
+        let colours = sys::VAProcColorProperties { color_range: sys::VA_SOURCE_RANGE_FULL as u8, ..Default::default() };
+        let mut params = sys::VAProcPipelineParameterBuffer {
+            surface: surface_id(src),
+            surface_region: &from,
+            surface_color_standard: sys::VAProcColorStandardType::VAProcColorStandardBT709,
+            output_region: &to,
+            output_color_standard: sys::VAProcColorStandardType::VAProcColorStandardBT709,
+            filter_flags: sys::VA_FILTER_SCALING_HQ,
+            input_color_properties: colours,
+            output_color_properties: colours,
+            ..Default::default()
+        };
+        // SAFETY: valid display, context and surfaces; the parameters outlive
+        // the calls, and the buffer is destroyed after the picture is done.
+        unsafe {
+            let mut buffer = VA_INVALID;
+            let kind = sys::VABufferType::VAProcPipelineParameterBufferType;
+            let size = size_of_val(&params) as u32;
+            va("vaCreateBuffer", sys::vaCreateBuffer(self.display, self.context, kind, size, 1, (&raw mut params).cast(), &mut buffer))?;
+            let done = va("vaBeginPicture", sys::vaBeginPicture(self.display, self.context, surface_id(&dst))).and_then(|()| {
+                let rendered = va("vaRenderPicture", sys::vaRenderPicture(self.display, self.context, &mut buffer, 1));
+                rendered.and(va("vaEndPicture", sys::vaEndPicture(self.display, self.context)))
+            });
+            sys::vaDestroyBuffer(self.display, buffer);
+            done?;
+        }
+        Ok(dst)
+    }
+}
+
+impl Drop for Scaler {
+    fn drop(&mut self) {
+        // SAFETY: destroys the IDs this scaler created (if it got that far).
+        unsafe {
+            if self.context != VA_INVALID {
+                sys::vaDestroyContext(self.display, self.context);
+            }
+            if self.config != VA_INVALID {
+                sys::vaDestroyConfig(self.display, self.config);
+            }
+        }
+    }
+}
+
+/// Whether a decoder can halve VAAPI frames on the GPU.
+enum Scaling {
+    /// Not needed so far.
+    Untried,
+    Ready(Scaler),
+    /// The driver can't: frames stay full size.
+    Unavailable,
+}
+
+/// Planar 4:2:0 `src` into the NV12 frame `dst`, which is either the same
+/// size or, with `half`, half of it (each pixel the mean of a 2×2 block, so
+/// sizes must be multiples of 4).
+fn planar_to_nv12(src: &ff::Frame, dst: &mut ff::Frame, half: bool) {
+    let (w, h) = (dst.width as usize, dst.height as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    // SAFETY: `nv12_from` checked that the source planes hold rows of their
+    // widths, and `dst` is a pooled frame of its size; every row is in bounds.
+    let row = |plane: usize, y: usize, len: usize| unsafe { slice::from_raw_parts(src.data[plane].add(y * src.linesize[plane] as usize), len) };
+    let row_mut =
+        |plane: usize, y: usize, len: usize| unsafe { slice::from_raw_parts_mut(dst.data[plane].add(y * dst.linesize[plane] as usize), len) };
+    let mean = |a: &[u8; 2], b: &[u8; 2]| ((a[0] as u16 + a[1] as u16 + b[0] as u16 + b[1] as u16 + 2) >> 2) as u8;
+    for y in 0..h {
+        let out = row_mut(0, y, w);
+        if half {
+            let (a, b) = (row(0, 2 * y, 2 * w).as_chunks().0, row(0, 2 * y + 1, 2 * w).as_chunks().0);
+            for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
+                *o = mean(a, b);
+            }
+        } else {
+            out.copy_from_slice(row(0, y, w));
+        }
+    }
+    for y in 0..ch {
+        let out = row_mut(1, y, 2 * cw).as_chunks_mut::<2>().0;
+        if half {
+            let pairs = |plane| (row(plane, 2 * y, 2 * cw).as_chunks().0, row(plane, 2 * y + 1, 2 * cw).as_chunks().0);
+            let ((u0, u1), (v0, v1)) = (pairs(1), pairs(2));
+            for (x, o) in out.iter_mut().enumerate() {
+                *o = [mean(&u0[x], &u1[x]), mean(&v0[x], &v1[x])];
+            }
+        } else {
+            for ((o, &u), &v) in out.iter_mut().zip(row(1, y, cw)).zip(row(2, y, cw)) {
+                *o = [u, v];
+            }
+        }
+    }
+}
+
 /// One FFmpeg HEVC decoder for one track.
 pub struct Decoder {
     ctx: CodecContext,
@@ -150,6 +300,7 @@ pub struct Decoder {
     outputs: BTreeMap<usize, ff::Frame>,
     pool: Option<Pool>,
     backend: Backend,
+    scaling: Scaling,
     /// The last frame handed out, repeated in place of frames that fail to
     /// decode (damaged recordings), as players do.
     last: Option<ff::Frame>,
@@ -202,6 +353,7 @@ impl Decoder {
             outputs: BTreeMap::new(),
             pool: None,
             backend: if device.is_some() { Backend::Vaapi } else { Backend::Software },
+            scaling: Scaling::Untried,
             last: None,
             concealed: 0,
         })
@@ -258,13 +410,14 @@ impl Decoder {
         Ok(true)
     }
 
-    /// Returns frame `index` (submitted with `output`) once decoded.
-    pub fn wait(&mut self, index: usize) -> Result<Frame> {
+    /// Returns frame `index` (submitted with `output`) once decoded, at
+    /// `resolution` if the decoder can scale it.
+    pub fn wait(&mut self, index: usize, resolution: Resolution) -> Result<Frame> {
         loop {
             if let Some(frame) = self.outputs.remove(&index) {
                 // Outputs of earlier frames nobody will collect (e.g. after a seek).
                 self.outputs.retain(|&i, _| i > index);
-                return match self.nv12_from(frame) {
+                return match self.nv12_from(frame, resolution) {
                     Ok(f) => {
                         self.last = f.0.new_ref();
                         Ok(f)
@@ -348,61 +501,72 @@ impl Decoder {
         Ok(f)
     }
 
-    fn nv12_from(&mut self, src: ff::Frame) -> Result<Frame> {
+    /// A decoded frame as NV12 in system memory, halved if asked and the
+    /// sizes allow (multiples of 4).
+    fn nv12_from(&mut self, src: ff::Frame, resolution: Resolution) -> Result<Frame> {
+        use sys::AVPixelFormat as F;
         let bad = |what: &str| -> Error { FfError::other("decode", format!("the decoder produced an unusable frame ({what})")).into() };
         let (w, h) = match (usize::try_from(src.width), usize::try_from(src.height)) {
             (Ok(w), Ok(h)) if w > 0 && h > 0 => (w, h),
             _ => return Err(bad("size")),
         };
-        let format = sys::AVPixelFormat(src.format);
+        let half = resolution == Resolution::Half && w.is_multiple_of(4) && h.is_multiple_of(4);
+        let format = F(src.format);
         // Planes must exist and rows hold at least a row of pixels (FFmpeg
         // allows negative strides; we don't use frames laid out that way).
         let plane_ok = |i: usize, min_row: usize| !src.data[i].is_null() && usize::try_from(src.linesize[i]).is_ok_and(|l| l >= min_row);
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let _ = ch;
+        let cw = w.div_ceil(2);
+        self.backend = if format == F::AV_PIX_FMT_VAAPI { Backend::Vaapi } else { Backend::Software };
         match format {
-            f if f == sys::AVPixelFormat::AV_PIX_FMT_NV12 && !(plane_ok(0, w) && plane_ok(1, 2 * cw)) => return Err(bad("planes")),
-            f if (f == sys::AVPixelFormat::AV_PIX_FMT_YUVJ420P || f == sys::AVPixelFormat::AV_PIX_FMT_YUV420P)
-                && !(plane_ok(0, w) && plane_ok(1, cw) && plane_ok(2, cw)) =>
-            {
-                return Err(bad("planes"));
-            }
-            _ => {}
-        }
-        self.backend = if format == sys::AVPixelFormat::AV_PIX_FMT_VAAPI { Backend::Vaapi } else { Backend::Software };
-        if format == sys::AVPixelFormat::AV_PIX_FMT_NV12 {
-            return Ok(Frame(src));
-        }
-        let mut dst = self.nv12_frame(w, h)?;
-        if format == sys::AVPixelFormat::AV_PIX_FMT_VAAPI {
-            if !download_mapped(&src, &mut dst) {
-                // SAFETY: valid frames; `dst` is allocated as NV12 of the same size.
-                check("av_hwframe_transfer_data", unsafe { sys::av_hwframe_transfer_data(dst.as_mut_ptr(), src.as_ptr(), 0) })?;
-            }
-            return Ok(Frame(dst));
-        }
-        if format != sys::AVPixelFormat::AV_PIX_FMT_YUVJ420P && format != sys::AVPixelFormat::AV_PIX_FMT_YUV420P {
-            return Err(FfError::other("decode", format!("unsupported pixel format {}", src.format)).into());
-        }
-        // Planar 4:2:0 → NV12.
-        let ch = h.div_ceil(2);
-        // SAFETY: plane pointers/strides describe the decoded frame and the
-        // pooled NV12 buffer; rows are read/written within their widths.
-        unsafe {
-            for y in 0..h {
-                ptr::copy_nonoverlapping(src.data[0].add(y * src.linesize[0] as usize), dst.data[0].add(y * dst.linesize[0] as usize), w);
-            }
-            for y in 0..ch {
-                let u = std::slice::from_raw_parts(src.data[1].add(y * src.linesize[1] as usize), cw);
-                let v = std::slice::from_raw_parts(src.data[2].add(y * src.linesize[2] as usize), cw);
-                let uv = std::slice::from_raw_parts_mut(dst.data[1].add(y * dst.linesize[1] as usize), 2 * cw);
-                for ((o, &u), &v) in uv.as_chunks_mut::<2>().0.iter_mut().zip(u).zip(v) {
-                    o[0] = u;
-                    o[1] = v;
+            F::AV_PIX_FMT_VAAPI => {
+                let src = if half { self.halved_on_gpu(src) } else { src };
+                let mut dst = self.nv12_frame(src.width as usize, src.height as usize)?;
+                if !download_mapped(&src, &mut dst) {
+                    // SAFETY: valid frames; `dst` is allocated as NV12 of the same size.
+                    check("av_hwframe_transfer_data", unsafe { sys::av_hwframe_transfer_data(dst.as_mut_ptr(), src.as_ptr(), 0) })?;
                 }
+                Ok(Frame(dst))
+            }
+            F::AV_PIX_FMT_YUVJ420P | F::AV_PIX_FMT_YUV420P => {
+                if !(plane_ok(0, w) && plane_ok(1, cw) && plane_ok(2, cw)) {
+                    return Err(bad("planes"));
+                }
+                let mut dst = if half { self.nv12_frame(w / 2, h / 2)? } else { self.nv12_frame(w, h)? };
+                planar_to_nv12(&src, &mut dst, half);
+                Ok(Frame(dst))
+            }
+            F::AV_PIX_FMT_NV12 if plane_ok(0, w) && plane_ok(1, 2 * cw) => Ok(Frame(src)),
+            F::AV_PIX_FMT_NV12 => Err(bad("planes")),
+            _ => Err(FfError::other("decode", format!("unsupported pixel format {}", src.format)).into()),
+        }
+    }
+
+    /// `src` (a VAAPI surface) halved by the GPU, or as it is if the driver
+    /// can't scale it.
+    fn halved_on_gpu(&mut self, src: ff::Frame) -> ff::Frame {
+        let size = (src.width, src.height);
+        if matches!(&self.scaling, Scaling::Ready(s) if s.source != size) {
+            self.scaling = Scaling::Untried;
+        }
+        if matches!(self.scaling, Scaling::Untried) {
+            self.scaling = match ff::vaapi_device().map(|device| Scaler::halving(device, size)) {
+                Some(Ok(scaler)) => Scaling::Ready(scaler),
+                Some(Err(e)) => {
+                    eprintln!("the GPU can't scale video, so the preview stays at full resolution: {e}");
+                    Scaling::Unavailable
+                }
+                None => Scaling::Unavailable,
+            };
+        }
+        let Scaling::Ready(scaler) = &self.scaling else { return src };
+        match scaler.scale(&src) {
+            Ok(halved) => halved,
+            Err(e) => {
+                eprintln!("scaling video on the GPU failed, so the preview stays at full resolution: {e}");
+                self.scaling = Scaling::Unavailable;
+                src
             }
         }
-        Ok(Frame(dst))
     }
 }
 
@@ -432,11 +596,15 @@ mod tests {
     }
 
     fn decode(file: &Insv, lens: usize, hardware: bool, frames: std::ops::Range<usize>) -> Vec<Frame> {
-        decode_where(file, lens, hardware, frames.end, |i| frames.contains(&i))
+        decode_at(file, lens, hardware, frames, Resolution::Full)
     }
 
-    /// Decodes frames `0..end`, outputting those `output` selects.
-    fn decode_where(file: &Insv, lens: usize, hardware: bool, end: usize, output: impl Fn(usize) -> bool) -> Vec<Frame> {
+    fn decode_at(file: &Insv, lens: usize, hardware: bool, frames: std::ops::Range<usize>, resolution: Resolution) -> Vec<Frame> {
+        decode_where(file, lens, hardware, frames.end, |i| frames.contains(&i).then_some(resolution))
+    }
+
+    /// Decodes frames `0..end`, outputting those `output` gives a resolution.
+    fn decode_where(file: &Insv, lens: usize, hardware: bool, end: usize, output: impl Fn(usize) -> Option<Resolution>) -> Vec<Frame> {
         let track = file.video_tracks().nth(lens).unwrap();
         let cfg = track.hevc.as_ref().unwrap();
         let find = |kind| cfg.parameter_sets.iter().find(|p| nal::hevc_type(p) == kind).unwrap();
@@ -446,13 +614,103 @@ mod tests {
         let mut out = Vec::new();
         for (i, s) in track.samples[..end].iter().enumerate() {
             let output = output(i);
-            d.submit(&bytes[s.offset as usize..][..s.size as usize], s.pts(), output, i).unwrap();
-            if output {
-                out.push(d.wait(i).unwrap());
+            d.submit(&bytes[s.offset as usize..][..s.size as usize], s.pts(), output.is_some(), i).unwrap();
+            if let Some(resolution) = output {
+                out.push(d.wait(i, resolution).unwrap());
             }
         }
         assert_eq!(d.backend(), if hardware { Backend::Vaapi } else { Backend::Software });
         out
+    }
+
+    /// `plane` of `frame` halved with a 2×2 box filter (`channels` interleaved samples per pixel).
+    fn box_halved(frame: &Frame, plane: usize, channels: usize) -> Vec<u8> {
+        let l = frame.lock();
+        let p = &l.planes[plane];
+        let row = |y: usize| &p.data[y * p.bytes_per_row..][..p.width * channels];
+        let mut out = Vec::new();
+        for y in 0..p.height / 2 {
+            let (a, b) = (row(2 * y), row(2 * y + 1));
+            for x in 0..p.width / 2 {
+                for c in 0..channels {
+                    let i = 2 * x * channels + c;
+                    let sum = a[i] as u16 + a[i + channels] as u16 + b[i] as u16 + b[i + channels] as u16;
+                    out.push(((sum + 2) >> 2) as u8);
+                }
+            }
+        }
+        out
+    }
+
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let mse = a.iter().zip(b).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum::<f64>() / a.len() as f64;
+        10.0 * (255.0f64.powi(2) / mse.max(1e-9)).log10()
+    }
+
+    fn mean(v: &[u8]) -> f64 {
+        v.iter().map(|&x| x as f64).sum::<f64>() / v.len() as f64
+    }
+
+    #[test]
+    fn halved_frames_show_the_same_picture() {
+        let Some(file) = sample() else { return };
+        for hardware in [false, ff::vaapi_device().is_some()] {
+            let (full, half) = (decode(&file, 0, hardware, 30..33), decode_at(&file, 0, hardware, 30..33, Resolution::Half));
+            for (f, h) in full.iter().zip(&half) {
+                let (w, height) = f.plane_size(0);
+                assert_eq!(h.plane_size(0), (w / 2, height / 2));
+                let (y, uv) = ((box_halved(f, 0, 1), luma(h)), (box_halved(f, 1, 2), chroma(h)));
+                if hardware {
+                    // The GPU's own, sharper filter (Intel's sits half a source pixel up
+                    // and left: 35 dB from a 2×2 mean): the same picture, no shift in
+                    // brightness or colour.
+                    assert!(
+                        psnr(&y.0, &y.1) > 30.0 && psnr(&uv.0, &uv.1) > 30.0,
+                        "luma {:.1} dB, chroma {:.1} dB",
+                        psnr(&y.0, &y.1),
+                        psnr(&uv.0, &uv.1)
+                    );
+                    assert!((mean(&y.0) - mean(&y.1)).abs() < 0.5 && (mean(&uv.0) - mean(&uv.1)).abs() < 0.5);
+                } else {
+                    assert!(y.0 == y.1 && uv.0 == uv.1, "software halving is a 2×2 mean");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn planar_frames_convert_to_nv12_at_full_and_half_size() {
+        let (w, h) = (8, 4);
+        let mut src = ff::Frame::new();
+        (src.width, src.height, src.format) = (w, h, sys::AVPixelFormat::AV_PIX_FMT_YUV420P.0);
+        // SAFETY: allocates the planes for the frame's format and size.
+        check("av_frame_get_buffer", unsafe { sys::av_frame_get_buffer(src.as_mut_ptr(), 0) }).unwrap();
+        let value = |plane: usize, x: usize, y: usize| (plane * 100 + y * 10 + x) as u8;
+        for plane in 0..3 {
+            let (pw, ph) = if plane == 0 { (w as usize, h as usize) } else { (w as usize / 2, h as usize / 2) };
+            for y in 0..ph {
+                for x in 0..pw {
+                    // SAFETY: within the allocated plane.
+                    unsafe { *src.data[plane].add(y * src.linesize[plane] as usize + x) = value(plane, x, y) };
+                }
+            }
+        }
+        let nv12 = |half: bool| {
+            let (dw, dh) = if half { (w / 2, h / 2) } else { (w, h) };
+            let mut dst = ff::Frame::new();
+            (dst.width, dst.height, dst.format) = (dw, dh, sys::AVPixelFormat::AV_PIX_FMT_NV12.0);
+            // SAFETY: allocates the planes for the frame's format and size.
+            check("av_frame_get_buffer", unsafe { sys::av_frame_get_buffer(dst.as_mut_ptr(), 0) }).unwrap();
+            planar_to_nv12(&src, &mut dst, half);
+            Frame(dst)
+        };
+        let full = nv12(false);
+        assert_eq!(luma(&full), (0..4).flat_map(|y| (0..8).map(move |x| value(0, x, y))).collect::<Vec<_>>());
+        assert_eq!(chroma(&full), (0..2).flat_map(|y| (0..4).flat_map(move |x| [value(1, x, y), value(2, x, y)])).collect::<Vec<_>>());
+        // Each pixel of the half-size frame is the rounded mean of a 2×2 block.
+        let half = nv12(true);
+        assert_eq!(luma(&half), [6, 8, 10, 12, 26, 28, 30, 32]);
+        assert_eq!(chroma(&half), [106, 206, 108, 208]);
     }
 
     #[test]
@@ -492,7 +750,7 @@ mod tests {
         let Some(file) = sample() else { return };
         for hardware in [false, ff::vaapi_device().is_some()] {
             let all = decode(&file, 0, hardware, 0..90);
-            let some = decode_where(&file, 0, hardware, 90, |i| i % 3 == 0);
+            let some = decode_where(&file, 0, hardware, 90, |i| (i % 3 == 0).then_some(Resolution::Full));
             for (k, frame) in some.iter().enumerate() {
                 assert!(luma(frame) == luma(&all[3 * k]), "frame {} differs (hardware: {hardware})", 3 * k);
             }
@@ -534,5 +792,25 @@ mod tests {
             assert!(luma(decoded) == luma(&sequential[0]), "lens {lens} differs after seek");
             assert!(chroma(decoded) == chroma(&sequential[0]), "lens {lens} chroma differs after seek");
         }
+    }
+
+    /// Frames come out at the playback resolution while playing, and full
+    /// size while paused.
+    #[test]
+    fn playback_resolution_applies_while_playing() {
+        let Some(file) = sample() else { return };
+        let full = file.video_tracks().next().unwrap().width as usize;
+        let mut player = Player::new(file.clone()).unwrap();
+        player.set_playback_resolution(Resolution::Half);
+        let paused = player.next().unwrap().unwrap();
+        assert_eq!((paused.resolution, paused.lenses[0].plane_size(0).0), (Resolution::Full, full));
+        player.set_playing(true);
+        let playing: Vec<_> = (0..20).map(|_| player.next().unwrap().unwrap()).collect();
+        let last = playing.last().unwrap();
+        assert_eq!((last.resolution, last.lenses[1].plane_size(0).0), (Resolution::Half, full / 2));
+        player.set_playing(false);
+        player.seek(last.index);
+        let sharp = player.next().unwrap().unwrap();
+        assert_eq!((sharp.index, sharp.resolution, sharp.lenses[0].plane_size(0).0), (last.index, Resolution::Full, full));
     }
 }

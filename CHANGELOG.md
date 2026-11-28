@@ -10,6 +10,11 @@
 - A Depth control for the view: from a normal lens (0%) to the tiny-planet projection (100%), so a keyframe can turn
   a tiny planet into a normal view.
 - Zoom is the export frame's field of view, so the framing is the same at any window size and in `insv export`.
+- Playback uses far less CPU: while playing, the picture is decoded at half resolution (scaled by the GPU's video
+  engine), and a paused picture is always full. On a 4K 100 fps recording playback takes half a CPU core instead of
+  more than a whole one. View → Playback switches to full resolution, and the choice is remembered.
+- Recordings open about four times faster (0.24 s instead of 0.9 s for an 11-minute 100 fps clip), and exports start
+  without recomputing the stabilization the editor already has.
 
 ## 0.0.1 — first public release
 
