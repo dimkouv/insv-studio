@@ -70,6 +70,21 @@ struct Luma {
 }
 
 impl Luma {
+    /// `frame`'s luma at half resolution (2×2 means), as floats.
+    fn halved(frame: &insv_decode::Frame, lens: &Lens) -> Self {
+        let locked = frame.lock();
+        let p = &locked.planes[0];
+        let (w, h) = (p.width / 2, p.height / 2);
+        let mut px = vec![0f32; w * h];
+        for y in 0..h {
+            let (r0, r1) = (&p.data[2 * y * p.bytes_per_row..], &p.data[(2 * y + 1) * p.bytes_per_row..]);
+            for x in 0..w {
+                px[y * w + x] = (r0[2 * x] as f32 + r0[2 * x + 1] as f32 + r1[2 * x] as f32 + r1[2 * x + 1] as f32) * 0.25;
+            }
+        }
+        Self { w, h, px, scale: w as f64 / lens.sensor_size }
+    }
+
     fn sample(&self, (x, y): (f64, f64)) -> Option<f32> {
         let (x, y) = (x * self.scale, y * self.scale);
         if x < 0.0 || y < 0.0 || x >= (self.w - 1) as f64 || y >= (self.h - 1) as f64 {
@@ -226,30 +241,8 @@ pub fn fit(file: &Arc<Insv>) -> Result<Option<SeamFit>> {
     let mut sets = Vec::new();
     for &f in &frames {
         player.seek(f);
-        let decoded = loop {
-            if let Some(d) = player.next() {
-                break d?;
-            }
-        };
-        let images: Vec<Luma> = decoded
-            .lenses
-            .iter()
-            .zip(&calib.lenses)
-            .map(|(lens, cal)| {
-                let locked = lens.lock();
-                let p = &locked.planes[0];
-                let (w, h) = (p.width / 2, p.height / 2);
-                let mut px = vec![0f32; w * h];
-                for y in 0..h {
-                    let (r0, r1) = (&p.data[2 * y * p.bytes_per_row..], &p.data[(2 * y + 1) * p.bytes_per_row..]);
-                    for x in 0..w {
-                        px[y * w + x] = (r0[2 * x] as f32 + r0[2 * x + 1] as f32 + r1[2 * x] as f32 + r1[2 * x + 1] as f32) * 0.25;
-                    }
-                }
-                Luma { w, h, px, scale: w as f64 / cal.sensor_size }
-            })
-            .collect();
-        sets.push(<[Luma; 2]>::try_from(images).ok().unwrap());
+        let decoded = player.next().ok_or_else(|| anyhow::anyhow!("the decoder stopped"))??;
+        sets.push(std::array::from_fn(|i| Luma::halved(&decoded.lenses[i], &calib.lenses[i])));
     }
     drop(player);
 
