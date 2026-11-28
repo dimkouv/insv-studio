@@ -14,9 +14,13 @@ id=io.github.dimkouv.InsvStudio
 
 cargo install --locked --path crates/insv-viewer
 cargo install --locked --path crates/insv-cli
+bin="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin"
 
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
-install -Dm644 "packaging/linux/$id.desktop" "$data/applications/$id.desktop"
+# The launcher entry names the program by its full path: desktops don't
+# necessarily have cargo's folder on their PATH.
+install -d "$data/applications"
+sed "s|^Exec=.*|Exec=\"$bin/insv-studio\" %f|" "packaging/linux/$id.desktop" >"$data/applications/$id.desktop"
 install -Dm644 "packaging/linux/$id.mime.xml" "$data/mime/packages/$id.xml"
 install -Dm644 assets/logo.svg "$data/icons/hicolor/scalable/apps/$id.svg"
 install -Dm644 assets/logo.png "$data/icons/hicolor/512x512/apps/$id.png"
@@ -27,6 +31,11 @@ command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 >/dev/null 2>&1 || true
 xdg-mime default "$id.desktop" video/x-insta360-insv 2>/dev/null || true
 
 echo "Installed. Open a clip with: insv-studio clip.insv (or double-click it / start INSV Studio from the launcher)."
+found=$(command -v insv-studio || true)
+if [ "$found" != "$bin/insv-studio" ]; then
+    echo "Note: in a terminal, insv-studio runs ${found:-nothing} instead of this build: $bin comes later on your PATH, or not at all."
+    echo "      An AppImage installed in ~/.local/bin, for example, comes first; remove ~/.local/bin/insv-studio and ~/.local/bin/insv."
+fi
 if ! command -v vainfo >/dev/null || ! vainfo >/dev/null 2>&1; then
     echo "Note: no working VAAPI driver found; decoding and encoding will run on the CPU (slower)."
 fi

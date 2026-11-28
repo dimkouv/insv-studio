@@ -261,11 +261,19 @@ impl Viewer {
         }
     }
 
+    /// Moves `step` frames from the frame on screen, or from the one a step
+    /// before is still heading to (holding an arrow key steps faster than
+    /// frames arrive).
     pub(crate) fn step(&mut self, step: f64) {
+        let from = match self.mode {
+            Mode::Clip if self.lanes[0].awaiting_seek => self.clock,
+            Mode::Clip => self.current_index() as f64,
+            Mode::Sequence => self.sequence_clock.floor(),
+        };
         self.set_playing(false);
         match self.mode {
-            Mode::Clip => self.seek((self.current_index() as f64 + step).max(0.0) as usize),
-            Mode::Sequence => self.seek_sequence(self.sequence_clock.floor() + step),
+            Mode::Clip => self.seek((from + step).max(0.0) as usize),
+            Mode::Sequence => self.seek_sequence(from + step),
         }
     }
 
