@@ -279,19 +279,10 @@ mod tests {
         let Ok(file) = std::fs::File::open(path) else { return };
         // SAFETY: read-only test mapping.
         let map = unsafe { memmap2::Mmap::map(&file).unwrap() };
-        let Some(moov_at) = boxes(&map)
-            .scan(0usize, |at, (kind, payload)| {
-                let start = *at;
-                *at += payload.len() + 8;
-                Some((kind, start, payload.len()))
-            })
-            .find(|(k, ..)| k == b"moov")
-            .map(|(_, start, len)| (start, len + 8))
-        else {
-            return;
-        };
-        let (start, len) = moov_at;
-        let original = map[..start + len].to_vec();
+        let Some(moov) = child(&map, b"moov") else { return };
+        // Just the index, as a file of its own: the sample data can be gigabytes.
+        let original = crate::mp4w::boxed(b"moov", moov);
+        let len = original.len();
         let mut seed = 0x9e3779b97f4a7c15u64;
         let mut next = || {
             seed ^= seed << 13;
@@ -302,11 +293,11 @@ mod tests {
         for round in 0..400 {
             let mut data = original.clone();
             for _ in 0..1 + round % 8 {
-                let at = start + (next() as usize % len);
+                let at = next() as usize % len;
                 data[at] = next() as u8;
             }
             if round % 5 == 0 {
-                data.truncate(start + (next() as usize % len));
+                data.truncate(next() as usize % len);
             }
             let result = std::panic::catch_unwind(|| read_tracks(&data).map(|t| t.len()));
             assert!(result.is_ok(), "panicked on corruption round {round}");

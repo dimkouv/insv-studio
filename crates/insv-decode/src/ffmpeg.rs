@@ -572,7 +572,7 @@ impl Decoder {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{ops::Range, sync::Arc};
 
     use insv::Insv;
 
@@ -595,16 +595,36 @@ mod tests {
         (0..p.height).flat_map(|y| p.data[y * p.bytes_per_row..][..2 * p.width].to_vec()).collect()
     }
 
-    fn decode(file: &Insv, lens: usize, hardware: bool, frames: std::ops::Range<usize>) -> Vec<Frame> {
+    /// Hashes of a frame's luma and chroma: enough to compare frames without keeping them.
+    fn fingerprint(frame: &Frame) -> (u64, u64) {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
+        (hasher.hash_one(luma(frame)), hasher.hash_one(chroma(frame)))
+    }
+
+    fn decode(file: &Insv, lens: usize, hardware: bool, frames: Range<usize>) -> Vec<Frame> {
         decode_at(file, lens, hardware, frames, Resolution::Full)
     }
 
-    fn decode_at(file: &Insv, lens: usize, hardware: bool, frames: std::ops::Range<usize>, resolution: Resolution) -> Vec<Frame> {
-        decode_where(file, lens, hardware, frames.end, |i| frames.contains(&i).then_some(resolution))
+    fn decode_at(file: &Insv, lens: usize, hardware: bool, frames: Range<usize>, resolution: Resolution) -> Vec<Frame> {
+        decode_where(file, lens, hardware, frames.end, |i| frames.contains(&i).then_some(resolution), |f| f)
     }
 
-    /// Decodes frames `0..end`, outputting those `output` gives a resolution.
-    fn decode_where(file: &Insv, lens: usize, hardware: bool, end: usize, output: impl Fn(usize) -> Option<Resolution>) -> Vec<Frame> {
+    /// Fingerprints of frames `frames` at full size.
+    fn fingerprints(file: &Insv, lens: usize, hardware: bool, frames: Range<usize>) -> Vec<(u64, u64)> {
+        decode_where(file, lens, hardware, frames.end, |i| frames.contains(&i).then_some(Resolution::Full), |f| fingerprint(&f))
+    }
+
+    /// Decodes frames `0..end`, outputting those `output` gives a resolution
+    /// and handing them to `keep`.
+    fn decode_where<T>(
+        file: &Insv,
+        lens: usize,
+        hardware: bool,
+        end: usize,
+        output: impl Fn(usize) -> Option<Resolution>,
+        keep: impl Fn(Frame) -> T,
+    ) -> Vec<T> {
         let track = file.video_tracks().nth(lens).unwrap();
         let cfg = track.hevc.as_ref().unwrap();
         let find = |kind| cfg.parameter_sets.iter().find(|p| nal::hevc_type(p) == kind).unwrap();
@@ -616,7 +636,7 @@ mod tests {
             let output = output(i);
             d.submit(&bytes[s.offset as usize..][..s.size as usize], s.pts(), output.is_some(), i).unwrap();
             if let Some(resolution) = output {
-                out.push(d.wait(i, resolution).unwrap());
+                out.push(keep(d.wait(i, resolution).unwrap()));
             }
         }
         assert_eq!(d.backend(), if hardware { Backend::Vaapi } else { Backend::Software });
@@ -720,13 +740,11 @@ mod tests {
             eprintln!("no VAAPI device; skipping");
             return;
         }
-        let (hw, sw) = (decode(&file, 0, true, 0..12), decode(&file, 0, false, 0..12));
+        let (hw, sw) = (fingerprints(&file, 0, true, 0..12), fingerprints(&file, 0, false, 0..12));
         for (i, (h, s)) in hw.iter().zip(&sw).enumerate() {
-            assert_eq!(h.plane_size(0), s.plane_size(0));
-            assert!(luma(h) == luma(s), "luma of frame {i} differs");
-            assert!(chroma(h) == chroma(s), "chroma of frame {i} differs");
+            assert!(h == s, "frame {i} differs");
         }
-        let y = luma(&sw[0]);
+        let y = luma(&decode(&file, 0, false, 0..1)[0]);
         assert!(y.iter().min() != y.iter().max(), "decoded a flat frame");
     }
 
@@ -737,10 +755,9 @@ mod tests {
         let Some(file) = sample() else { return };
         for hardware in [false, ff::vaapi_device().is_some()] {
             let target = 40;
-            let all = decode(&file, 0, hardware, 0..target + 1);
-            let skipped = decode(&file, 0, hardware, target..target + 1);
-            assert!(luma(&all[target]) == luma(&skipped[0]), "frame {target} differs after decode-only frames (hardware: {hardware})");
-            assert!(chroma(&all[target]) == chroma(&skipped[0]), "chroma of frame {target} differs (hardware: {hardware})");
+            let all = fingerprints(&file, 0, hardware, 0..target + 1);
+            let skipped = fingerprints(&file, 0, hardware, target..target + 1);
+            assert!(all[target] == skipped[0], "frame {target} differs after decode-only frames (hardware: {hardware})");
         }
     }
 
@@ -749,10 +766,10 @@ mod tests {
     fn interleaved_decode_only_frames_keep_references_intact() {
         let Some(file) = sample() else { return };
         for hardware in [false, ff::vaapi_device().is_some()] {
-            let all = decode(&file, 0, hardware, 0..90);
-            let some = decode_where(&file, 0, hardware, 90, |i| (i % 3 == 0).then_some(Resolution::Full));
+            let all = fingerprints(&file, 0, hardware, 0..90);
+            let some = decode_where(&file, 0, hardware, 90, |i| (i % 3 == 0).then_some(Resolution::Full), |f| fingerprint(&f));
             for (k, frame) in some.iter().enumerate() {
-                assert!(luma(frame) == luma(&all[3 * k]), "frame {} differs (hardware: {hardware})", 3 * k);
+                assert!(*frame == all[3 * k], "frame {} differs (hardware: {hardware})", 3 * k);
             }
         }
     }
@@ -762,7 +779,7 @@ mod tests {
     #[test]
     fn catching_up_delivers_correct_frames() {
         let Some(file) = sample() else { return };
-        let reference = decode(&file, 0, ff::vaapi_device().is_some(), 0..300);
+        let reference = fingerprints(&file, 0, ff::vaapi_device().is_some(), 0..300);
         let player = Player::new(file.clone()).unwrap();
         let _ = player.next();
         player.set_playing(true);
@@ -772,7 +789,7 @@ mod tests {
             if f.index >= 290 {
                 break;
             }
-            assert!(luma(&f.lenses[0]) == luma(&reference[f.index]), "frame {} differs while catching up", f.index);
+            assert!(fingerprint(&f.lenses[0]) == reference[f.index], "frame {} differs while catching up", f.index);
             checked += 1;
             player.skip_until(f.index + 7);
         }
@@ -788,9 +805,8 @@ mod tests {
         let frame = player.next().unwrap().unwrap();
         assert_eq!(frame.index, target);
         for (lens, decoded) in frame.lenses.iter().enumerate() {
-            let sequential = decode(&file, lens, ff::vaapi_device().is_some(), target..target + 1);
-            assert!(luma(decoded) == luma(&sequential[0]), "lens {lens} differs after seek");
-            assert!(chroma(decoded) == chroma(&sequential[0]), "lens {lens} chroma differs after seek");
+            let sequential = fingerprints(&file, lens, ff::vaapi_device().is_some(), target..target + 1);
+            assert!(fingerprint(decoded) == sequential[0], "lens {lens} differs after seek");
         }
     }
 
