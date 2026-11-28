@@ -4,7 +4,8 @@
 //! Backends: VideoToolbox on macOS (frames stay in IOSurfaces for zero-copy
 //! GPU import); FFmpeg elsewhere (VAAPI hardware decoding/encoding when
 //! available, multi-threaded software otherwise). Both hand out NV12
-//! full-range frames with the same [`Frame`] / [`Locked`] interface.
+//! full-range frames with the same [`Frame`] / [`Locked`] interface, at the
+//! recording's resolution or, for a lighter preview, half of it.
 
 mod codec;
 mod player;
@@ -41,6 +42,18 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The size frames are decoded at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Resolution {
+    /// The recording's own.
+    #[default]
+    Full,
+    /// Half the width and height: a quarter of the pixels to copy out of the
+    /// decoder and on to the GPU. Where frames reach the GPU without copies
+    /// (VideoToolbox), or the hardware can't scale them, they stay full size.
+    Half,
+}
 
 #[cfg(target_os = "macos")]
 fn check(what: &'static str, status: i32) -> Result<()> {

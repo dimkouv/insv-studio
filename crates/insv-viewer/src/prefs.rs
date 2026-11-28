@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+use insv_decode::Resolution;
+
 /// `name` in the app's config folder.
 pub fn file(name: &str) -> Option<PathBuf> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -23,11 +25,27 @@ pub fn write(name: &str, text: &str) {
     }
 }
 
+fn read(name: &str) -> Option<String> {
+    std::fs::read_to_string(file(name)?).ok()
+}
+
 /// The width the sidebar was last given, in points.
 pub fn sidebar_width() -> Option<f32> {
-    std::fs::read_to_string(file("sidebar-width")?).ok()?.trim().parse().ok().filter(|w: &f32| w.is_finite())
+    read("sidebar-width")?.trim().parse().ok().filter(|w: &f32| w.is_finite())
 }
 
 pub fn set_sidebar_width(width: f32) {
     write("sidebar-width", &format!("{width:.0}\n"));
+}
+
+/// The resolution playback was last set to (half unless chosen otherwise).
+pub fn playback_resolution() -> Resolution {
+    match read("playback").as_deref().map(str::trim) {
+        Some("full") => Resolution::Full,
+        _ => Resolution::Half,
+    }
+}
+
+pub fn set_playback_resolution(resolution: Resolution) {
+    write("playback", if resolution == Resolution::Full { "full\n" } else { "half\n" });
 }

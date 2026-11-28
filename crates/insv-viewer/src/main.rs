@@ -39,6 +39,7 @@ use insv::{
     motion::{Horizon, Smoothing},
 };
 use insv_audio::{camera::CameraAudio, mix::Program, output::Output};
+use insv_decode::Resolution;
 use insv_export::{Layout, Soundtrack, VideoSettings};
 use insv_render::{Filter, Projection, Scene, View};
 use jobs::Job;
@@ -213,6 +214,8 @@ struct Viewer {
 
     mode: Mode,
     playing: bool,
+    /// The resolution of the picture while playing (paused, it's always full).
+    playback: Resolution,
     /// Clip position in source frames.
     clock: f64,
     /// Sequence position in output frames.
@@ -298,7 +301,8 @@ impl Viewer {
     /// The editor for `file`, already opened and calibrated.
     fn new(rs: &eframe::egui_wgpu::RenderState, file: Arc<Insv>, scene: Scene) -> anyhow::Result<Self> {
         let srgb = render::install(rs, scene.lens_size);
-        let lane = Lane::new(file.clone())?;
+        let playback = prefs::playback_resolution();
+        let lane = Lane::new(file.clone(), playback)?;
         let (frame_count, fps) = (lane.player.frame_count, lane.player.fps);
         let camera_audio = CameraAudio::new(&file).unwrap_or_else(|e| {
             eprintln!("camera audio: {e:#}");
@@ -323,6 +327,7 @@ impl Viewer {
             filter_strength: 1.0,
             mode: Mode::Clip,
             playing: false,
+            playback,
             clock: 0.0,
             sequence_clock: 0.0,
             scrubbing: false,
@@ -661,11 +666,23 @@ impl Viewer {
                 Mode::Sequence => self.seek_sequence(0.0),
             }
         }
+        let stopped = self.playing && !playing;
         self.playing = playing;
-        for lane in &self.lanes {
+        for lane in &mut self.lanes {
             lane.player.set_playing(playing);
+            if stopped {
+                lane.sharpen();
+            }
         }
         self.restart_audio();
+    }
+
+    fn set_playback_resolution(&mut self, resolution: Resolution) {
+        self.playback = resolution;
+        prefs::set_playback_resolution(resolution);
+        for lane in &self.lanes {
+            lane.player.set_playback_resolution(resolution);
+        }
     }
 
     /// Play / pause `mode`, switching to it if needed.
@@ -767,7 +784,7 @@ impl Viewer {
             return;
         }
         if layout.ranges.len() > 1 && self.lanes.len() < 2 {
-            match Lane::new(self.file.clone()) {
+            match Lane::new(self.file.clone(), self.playback) {
                 Ok(lane) => {
                     lane.player.set_playing(self.playing);
                     self.lanes.push(lane);
@@ -1022,14 +1039,16 @@ impl Viewer {
     /// "Stats for nerds" in the viewport's bottom-right corner.
     fn paint_stats(&self, ui: &egui::Ui, area: egui::Rect) {
         let upload = self.upload_us.load(Ordering::Relaxed) as f32 / 1000.0;
-        let text = format!("video  {:5.1} fps\ndecode {:5.1} ms\nupload {:5.1} ms", self.stats.video_fps, self.stats.decode_ms, upload);
+        let size = self.lanes[0].current.as_ref().map_or(0, |f| f.lenses[0].plane_size(0).0);
+        let text =
+            format!("video  {:5.1} fps\ndecode {:5.1} ms\nupload {:5.1} ms\nlens   {size:5} px", self.stats.video_fps, self.stats.decode_ms, upload);
         let galley = ui.painter().layout_no_wrap(text, egui::FontId::monospace(11.0), Color32::from_white_alpha(200));
         let pad = egui::vec2(6.0, 4.0);
         let rect = egui::Rect::from_min_size(area.right_bottom() - galley.size() - pad * 2.0 - egui::vec2(8.0, 8.0), galley.size() + pad * 2.0);
         ui.painter().rect_filled(rect, 4.0, Color32::from_black_alpha(140));
         ui.painter().galley(rect.min + pad, galley, Color32::WHITE);
         ui.interact(rect, ui.scope_id().with("stats"), Sense::hover()).on_hover_text(
-            "Stats for nerds: frames shown per second, time to decode both lenses of a frame, and time to hand it to the GPU (≈0 with zero-copy).",
+            "Stats for nerds: frames shown per second, time to decode both lenses of a frame, time to hand it to the GPU (≈0 with zero-copy), and the size of the lens images.",
         );
     }
 }

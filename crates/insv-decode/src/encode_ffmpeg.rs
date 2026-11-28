@@ -130,8 +130,8 @@ impl Session {
         let mut hw_frames = None;
         if vaapi {
             let device = ff::vaapi_device().ok_or_else(|| FfError::other("vaapi", "no VAAPI device"))?;
-            hw_frames = Some(Self::surfaces(device, cfg.width, cfg.height)?);
-            ctx.hw_frames_ctx = hw_frames.as_ref().unwrap().new_ref();
+            let surfaces = hw_frames.insert(ff::vaapi_surfaces(device, cfg.width as c_int, cfg.height as c_int, 16)?);
+            ctx.hw_frames_ctx = surfaces.new_ref();
             ctx.set_option("rc_mode", "VBR")?;
             if low_power {
                 ctx.set_option("low_power", "1")?;
@@ -175,24 +175,6 @@ impl Session {
         let extradata = encoder.ctx.extradata().to_vec();
         encoder.note_parameter_sets(&nal::annexb(&extradata));
         Ok(encoder)
-    }
-
-    /// A pool of VAAPI NV12 surfaces for the encoder's input.
-    fn surfaces(device: &BufferRef, width: u32, height: u32) -> Result<BufferRef> {
-        // SAFETY: allocates and initialises a frames context on the device;
-        // the reference is owned by the returned BufferRef.
-        unsafe {
-            let frames = sys::av_hwframe_ctx_alloc(device.as_ptr());
-            let frames = BufferRef::from_raw(frames).ok_or_else(|| FfError::other("av_hwframe_ctx_alloc", "out of memory"))?;
-            let fc = &mut *((*frames.as_ptr()).data as *mut sys::AVHWFramesContext);
-            fc.format = sys::AVPixelFormat::AV_PIX_FMT_VAAPI;
-            fc.sw_format = sys::AVPixelFormat::AV_PIX_FMT_NV12;
-            fc.width = width as c_int;
-            fc.height = height as c_int;
-            fc.initial_pool_size = 16;
-            check("av_hwframe_ctx_init", sys::av_hwframe_ctx_init(frames.as_ptr()))?;
-            Ok(frames)
-        }
     }
 
     /// Queues one NV12 frame for encoding: a luma plane and an interleaved

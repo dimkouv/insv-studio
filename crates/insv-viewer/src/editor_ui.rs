@@ -5,6 +5,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke};
 use insv::motion::{Horizon, Smoothing};
+use insv_decode::Resolution;
 use insv_render::{Filter, Projection, View};
 
 use crate::{
@@ -431,6 +432,23 @@ impl Viewer {
                 ],
             );
         });
+        // VideoToolbox's frames reach the GPU without copies, so there's nothing to save there.
+        if cfg!(not(target_os = "macos")) {
+            let mut playback = self.playback;
+            style::row(ui, "Playback", "The resolution of the picture while it plays. Paused, and in exports, it's always full.", |ui| {
+                style::segmented(
+                    ui,
+                    &mut playback,
+                    &[
+                        (Resolution::Half, "Half", "Plays at half resolution, with a fraction of the CPU. Pause for the full picture."),
+                        (Resolution::Full, "Full", "Plays at full resolution: sharper, but takes several times the CPU."),
+                    ],
+                );
+            });
+            if playback != self.playback {
+                self.set_playback_resolution(playback);
+            }
+        }
         ui.horizontal(|ui| {
             if ui.button("Reset view").on_hover_text("Back to the default direction, zoom, depth and tilt.").clicked() {
                 self.view = self.view.preset();
