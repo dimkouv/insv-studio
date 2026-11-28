@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = "1.0.104"
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 insv = { path = "../insv" }
 insv-decode = { path = "../insv-decode" }
 insv-render = { path = "../insv-render" }

@@ -13,6 +13,9 @@
 - Playback uses far less CPU: while playing, the picture is decoded at half resolution (scaled by the GPU's video
   engine), and a paused picture is always full. On a 4K 100 fps recording playback takes half a CPU core instead of
   more than a whole one. View → Playback switches to full resolution, and the choice is remembered.
+- Photos: the Photo button next to Export (or P) saves the frame on screen as a 4K JPEG of the bright 9:16 or 16:9
+  area, rendered from the full-resolution frame with supersampling, the Enhance look and the colour filter, into
+  the exports folder.
 - Recordings open about four times faster (0.24 s instead of 0.9 s for an 11-minute 100 fps clip), and exports start
   without recomputing the stabilization the editor already has.
 

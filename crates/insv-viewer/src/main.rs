@@ -5,7 +5,8 @@
 //! off / level / lock · S: cycle stabilization · R: export frame 9:16 / 16:9 ·
 //! I/O: mark segment in/out · Delete: remove segment at playhead ·
 //! K / ⇧K: add / remove keyframe · ⇧← / ⇧→: previous / next keyframe ·
-//! ⌘Z / ⇧⌘Z: undo / redo · Tab: sidebar · drag: look around · scroll: zoom.
+//! P: save a photo · ⌘Z / ⇧⌘Z: undo / redo · Tab: sidebar · drag: look
+//! around · scroll: zoom.
 
 mod app;
 mod edit;
@@ -60,6 +61,10 @@ fn keys(text: &str) -> String {
 /// The sidebar's width when first shown, and the widths it can be dragged to.
 const SIDEBAR_WIDTH: f32 = 330.0;
 const SIDEBAR_WIDTHS: std::ops::RangeInclusive<f32> = 280.0..=520.0;
+
+/// Photo sizes: 4K, the largest export size.
+const PHOTO_TALL: (u32, u32) = (2160, 3840);
+const PHOTO_WIDE: (u32, u32) = (3840, 2160);
 
 /// Without audio output, let the clock run at most this many frames ahead of
 /// the decoder before slowing playback down to decoder speed.
@@ -397,12 +402,43 @@ impl Viewer {
     }
 
     fn start_job(&mut self, kind: jobs::Kind, out_dir: PathBuf) {
-        let needs_segments = !matches!(kind, jobs::Kind::Whole(_));
+        let needs_segments = !matches!(kind, jobs::Kind::Whole(_) | jobs::Kind::Photo { .. });
         if (needs_segments && self.edit.project.segments.is_empty()) || self.job.as_ref().is_some_and(|j| !j.is_finished()) {
             return;
         }
         let soundtrack = self.soundtrack();
         self.job = Some(Job::spawn(self.file.clone(), self.scene.clone(), self.edit.project.segments.clone(), kind, soundtrack, out_dir));
+    }
+
+    /// Why there can't be a photo now, if there can't.
+    fn photo_unavailable(&self) -> Option<&'static str> {
+        if self.view.projection == Projection::Equirect {
+            Some("Switch to the Normal or Planet view to frame a photo.")
+        } else if self.job.as_ref().is_some_and(|j| !j.is_finished()) {
+            Some("An export is running; its progress is in the sidebar.")
+        } else {
+            None
+        }
+    }
+
+    /// The photo's size: the export frame's shape at 4K.
+    fn photo_size(&self) -> (u32, u32) {
+        if self.wide { PHOTO_WIDE } else { PHOTO_TALL }
+    }
+
+    /// Saves the frame on screen as a photo of the bright frame in the view,
+    /// with the colour look, into the exports folder.
+    fn save_photo(&mut self) {
+        if self.photo_unavailable().is_some() {
+            return;
+        }
+        let mut settings = self.sequence_settings();
+        // Exactly the view on screen, also when it was changed by hand between keyframes.
+        settings.keyframes = Default::default();
+        settings.view = self.view;
+        (settings.width, settings.height) = self.photo_size();
+        let out_dir = self.export.exports_dir(&self.file.path);
+        self.start_job(jobs::Kind::Photo { frame: self.current_index(), settings }, out_dir);
     }
 
     /// Exports show what's inside the frame drawn over the view (the view's
@@ -834,6 +870,9 @@ impl Viewer {
             self.edit.change(|p| {
                 p.segments.remove(i);
             });
+        }
+        if pressed(Key::P) && !modifiers.command {
+            self.save_photo();
         }
         if pressed(Key::R) {
             self.wide = !self.wide;
