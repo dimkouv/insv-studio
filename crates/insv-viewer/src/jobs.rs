@@ -26,6 +26,8 @@ pub enum Kind {
     Video(VideoSettings),
     /// All segments rendered back to back into one video.
     MergedVideo(VideoSettings),
+    /// One source frame as a photo.
+    Photo { frame: usize, settings: VideoSettings },
 }
 
 pub struct Job {
@@ -48,9 +50,12 @@ impl Job {
             Kind::Whole(_) | Kind::MergedVideo(_) => "Rendering the video",
             Kind::Insv => "Saving .insv",
             Kind::Video(_) => "Rendering videos",
+            Kind::Photo { .. } => "Saving the photo",
         };
-        // A merged export is a single job item.
-        let count = if matches!(kind, Kind::MergedVideo(_) | Kind::Whole(_)) { 1 } else { segments.len() };
+        let count = match kind {
+            Kind::Insv | Kind::Video(_) => segments.len(),
+            Kind::Whole(_) | Kind::MergedVideo(_) | Kind::Photo { .. } => 1,
+        };
         let worker = Worker { file, scene, out_dir: out_dir.clone(), progress: Arc::default(), segment: Arc::default(), log: Arc::default() };
         let (progress, segment, log) = (worker.progress.clone(), worker.segment.clone(), worker.log.clone());
         let thread = std::thread::Builder::new()
@@ -61,6 +66,7 @@ impl Job {
                     Kind::Insv => worker.trim(&segments),
                     Kind::Video(settings) => worker.render_each(&segments, &settings, &soundtrack),
                     Kind::MergedVideo(settings) => worker.render_merged(&segments, &settings, &soundtrack),
+                    Kind::Photo { frame, settings } => worker.photo(frame, &settings),
                 };
                 if let Err(e) = result {
                     worker.say(format!("✗ {e:#}"));
@@ -155,6 +161,14 @@ impl Worker {
         let stem = self.file.path.file_stem().unwrap_or_default().to_string_lossy();
         let path = self.out_dir.join(format!("{stem}_full_{}x{}.mp4", settings.width, settings.height));
         self.render(std::slice::from_ref(&(0..frames)), settings, &Soundtrack::original(), &path)?;
+        self.finish(1);
+        Ok(())
+    }
+
+    fn photo(&self, frame: usize, settings: &VideoSettings) -> anyhow::Result<()> {
+        let path = insv_export::photo_path(&self.file, frame, self.scene.fps, &self.out_dir);
+        let bytes = insv_export::export_photo(&self.file, &self.scene, frame, settings, &path)?;
+        self.say(format!("✓ {} ({:.1} MB)", path.file_name().unwrap_or_default().to_string_lossy(), bytes as f64 / 1e6));
         self.finish(1);
         Ok(())
     }

@@ -23,6 +23,7 @@ pub enum Icon {
     Keyboard,
     Info,
     Film,
+    Camera,
     /// Add a keyframe: a diamond with a plus.
     KeyframeAdd,
     /// Remove the keyframe here: a filled diamond with a minus.
@@ -128,6 +129,12 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.add(Shape::convex_polygon(vec![flip(at(0.04, 0.5)), flip(at(0.36, 0.2)), flip(at(0.36, 0.8))], color, Stroke::NONE));
             let diamond = vec![flip(at(0.7, 0.2)), flip(at(1.0, 0.5)), flip(at(0.7, 0.8)), flip(at(0.4, 0.5))];
             painter.add(Shape::closed_line(diamond, stroke));
+        }
+        Icon::Camera => {
+            let body = Rect::from_min_max(at(0.06, 0.3), at(0.94, 0.86));
+            painter.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Middle);
+            painter.line(vec![at(0.32, 0.3), at(0.4, 0.14), at(0.6, 0.14), at(0.68, 0.3)], stroke);
+            painter.circle_stroke(at(0.5, 0.58), rect.width() * 0.17, stroke);
         }
         Icon::Film => {
             let r = Rect::from_min_max(at(0.1, 0.12), at(0.9, 0.88));

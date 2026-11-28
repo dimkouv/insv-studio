@@ -313,8 +313,12 @@ impl ExportDialog {
     }
 
     fn out_dir(&mut self, source: &Path) -> PathBuf {
-        let base = self.base_dir(source);
-        base.join(if self.target == Target::Insv { "trimmed" } else { "exports" })
+        if self.target == Target::Insv { self.base_dir(source).join("trimmed") } else { self.exports_dir(source) }
+    }
+
+    /// Where rendered videos and photos go.
+    pub fn exports_dir(&mut self, source: &Path) -> PathBuf {
+        self.base_dir(source).join("exports")
     }
 
     fn folder_row(&mut self, ui: &mut egui::Ui, source: &Path) {

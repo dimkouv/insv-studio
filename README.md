@@ -29,6 +29,7 @@ It needs x86-64 Linux from about 2022 on (Ubuntu 22.04, Debian 12, Fedora 36 or 
 - Adds music, loudness-normalized, with cuts that snap to its beats.
 - Exports the whole clip or your segments as H.264 or HEVC MP4, 9:16 or 16:9, up to 4K: joined with cuts, cross-fades or fades through black, or one video per segment.
 - Exports lossless `.insv` cuts that Insta360's own software can still edit.
+- Saves 4K photos of any frame, framed like the video (P).
 - Applies colour filters.
 
 It was developed with the Insta360 X5. Other cameras that record dual-lens `.insv` files may work but haven't been tested; reports are welcome.
@@ -43,6 +44,7 @@ It was developed with the Insta360 X5. Other cameras that record dual-lens `.ins
 | Home | Back to the start |
 | 1 / 2 / 3 | Normal / 360° / tiny planet |
 | K | Add a keyframe with the current view (Shift+K removes it) |
+| P | Save a 4K photo of the frame |
 | H / S | Horizon / stabilization |
 | Ctrl+Z | Undo |
 | ? | All shortcuts |

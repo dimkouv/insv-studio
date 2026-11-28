@@ -71,6 +71,19 @@ impl Viewer {
                 if export.clicked() {
                     self.export.open = true;
                 }
+                let unavailable = self.photo_unavailable();
+                let (w, h) = self.photo_size();
+                let ratio = if self.wide { "16:9" } else { "9:16" };
+                let photo = ui
+                    .add_enabled_ui(unavailable.is_none(), |ui| icons::labeled_button(ui, Icon::Camera, "Photo", false))
+                    .inner
+                    .on_hover_text(format!(
+                        "Save this frame as a {w}×{h} photo of the bright {ratio} area, with the colour look, in the exports folder. (P)"
+                    ))
+                    .on_disabled_hover_text(unavailable.unwrap_or_default());
+                if photo.clicked() {
+                    self.save_photo();
+                }
                 ui.add_space(4.0);
                 if icons::button(ui, Icon::Sidebar, 18.0).on_hover_text("Show or hide the sidebar (Tab)").clicked() {
                     self.sidebar = !self.sidebar;
