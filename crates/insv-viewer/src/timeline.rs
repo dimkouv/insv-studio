@@ -14,6 +14,7 @@ use crate::{
     edit::{Music, Project, Segment},
     export_dialog,
     icons::{self, Icon},
+    keyframe_ui::{Lane, Placement},
     style,
 };
 
@@ -345,7 +346,15 @@ impl Viewer {
         let layout = self.layout.1.clone();
         let scale = Scale { left: sequence_rect.left(), width: sequence_rect.width(), total: layout.total as f64, fps: self.fps };
 
-        self.sequence_interaction(ui, &sequence, &layout, scale);
+        // Keyframes along the top of the sequence lane come first.
+        let (key_x, key_frame) = (
+            |f: usize| layout.output_of(f).map(|o| scale.x(o as f64)),
+            |x: f32| layout.frame((scale.frame(x).max(0.0) as usize).min(layout.total.saturating_sub(1))).frame,
+        );
+        let keys = Placement { lane: Lane::Sequence, rect: sequence_rect.with_max_y(sequence_rect.top() + 15.0), x: &key_x, frame: &key_frame };
+        if !self.keyframe_input(ui, &sequence, &keys) {
+            self.sequence_interaction(ui, &sequence, &layout, scale);
+        }
         self.music_interaction(ui, &lane, music_rect, &layout, scale);
         // The interactions may have changed the project.
         self.refresh_layout();
@@ -359,6 +368,9 @@ impl Viewer {
             _ => None,
         };
         paint_sequence(painter, sequence_rect, &layout, scale, boundary, block);
+        let key_x = |f: usize| layout.output_of(f).map(|o| scale.x(o as f64));
+        let keys = Placement { x: &key_x, ..keys };
+        self.paint_keyframes(painter, &sequence, &keys, sequence_rect.top() + 7.0, 4.5);
         self.paint_music(painter, music_rect, &layout, scale);
 
         // Play head across both lanes.

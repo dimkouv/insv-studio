@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Keyframes: pin the view (direction, zoom, depth and tilt) to moments of the recording, and playback and every
+  export move smoothly between them. Add one with K or the button next to the play controls, then change the view
+  to reframe it. Moves are smooth (easing out and in, flowing through keyframes in between, never overshooting),
+  linear or hold-then-cut. Keyframes show on the clip and sequence timelines, where they can be dragged to retime
+  them or right-clicked; they're saved with the edit, undoable, and used by `insv export`.
+- A Depth control for the view: from a normal lens (0%) to the tiny-planet projection (100%), so a keyframe can turn
+  a tiny planet into a normal view.
+- Zoom is the export frame's field of view, so the framing is the same at any window size and in `insv export`.
+
 ## 0.0.1 — first public release
 
 INSV Studio views, cuts and exports Insta360 `.insv` 360° video on Linux, distributed as an AppImage for x86-64

@@ -25,6 +25,7 @@ It needs x86-64 Linux from about 2022 on (Ubuntu 22.04, Debian 12, Fedora 36 or 
 - Plays the camera's recordings in real time, including 100 fps clips, in a normal view, the full 360° panorama or tiny planet.
 - Stabilizes the shot and levels or locks the horizon using the camera's motion sensor.
 - Cuts: mark the parts to keep with I and O, then play them back to back as a sequence.
+- Animates the framing with keyframes: pin a direction, zoom, depth and tilt to moments of the clip, and the view moves smoothly between them, e.g. from a tiny planet into a normal view and up to the sky.
 - Adds music, loudness-normalized, with cuts that snap to its beats.
 - Exports the whole clip or your segments as H.264 or HEVC MP4, 9:16 or 16:9, up to 4K: joined with cuts, cross-fades or fades through black, or one video per segment.
 - Exports lossless `.insv` cuts that Insta360's own software can still edit.
@@ -41,6 +42,7 @@ It was developed with the Insta360 X5. Other cameras that record dual-lens `.ins
 | ← / → | Previous / next frame |
 | Home | Back to the start |
 | 1 / 2 / 3 | Normal / 360° / tiny planet |
+| K | Add a keyframe with the current view (Shift+K removes it) |
 | H / S | Horizon / stabilization |
 | Ctrl+Z | Undo |
 | ? | All shortcuts |
@@ -53,6 +55,7 @@ The installer also adds `insv`, a command-line tool for the same recordings:
 insv inspect clip.insv                            # camera, tracks, calibration, motion data
 insv trim clip.insv -r 5-12 -r 1:05-1:30          # lossless .insv cuts
 insv export clip.insv -r 4-10 -r 15-20 --merge    # one MP4 from two segments
+insv export clip.insv --merge                     # the segments, music and keyframes set in the editor
 ```
 
 With the AppImage alone, run it as `./INSV_Studio-*.AppImage insv …`.

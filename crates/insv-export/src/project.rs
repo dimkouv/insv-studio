@@ -1,14 +1,21 @@
-//! The edit of one clip: segments to keep, how they're joined and the
-//! soundtrack. Persisted next to the media file (`<file>.insv.segments`) so
-//! it survives restarts and the CLI renders exactly what the editor shows.
+//! The edit of one clip: segments to keep, how they're joined, the
+//! soundtrack and the keyframed framing. Persisted next to the media file
+//! (`<file>.insv.segments`) so it survives restarts and the CLI renders
+//! exactly what the editor shows.
 //!
-//! Format: one `start end` frame pair per line, then `key value` lines.
+//! Format: one `start end` frame pair per line, then `key value` lines, with
+//! one `keyframe frame yaw pitch roll fov depth ease` line per keyframe.
 
 use std::path::{Path, PathBuf};
 
 use insv_audio::BeatGrid;
 
-use crate::Transition;
+use insv_render::View;
+
+use crate::{
+    Transition,
+    keyframes::{Ease, Keyframe, Keyframes},
+};
 
 /// Frames `[start, end)`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,11 +58,20 @@ pub struct Project {
     pub music: Option<Music>,
     /// Camera audio level; 1.0 = as recorded.
     pub original_volume: f32,
+    /// The framing over time, when it's keyframed.
+    pub keyframes: Keyframes,
 }
 
 impl Default for Project {
     fn default() -> Self {
-        Self { segments: Vec::new(), transition: Transition::Crossfade, transition_s: 0.5, music: None, original_volume: 1.0 }
+        Self {
+            segments: Vec::new(),
+            transition: Transition::Crossfade,
+            transition_s: 0.5,
+            music: None,
+            original_volume: 1.0,
+            keyframes: Keyframes::default(),
+        }
     }
 }
 
@@ -116,6 +132,7 @@ impl Project {
     fn parse(text: &str) -> Self {
         let mut p = Project::default();
         let mut music: Option<Music> = None;
+        let mut keyframes = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             let (key, value) = line.split_once(' ').map_or((line, ""), |(k, v)| (k, v.trim()));
@@ -156,6 +173,15 @@ impl Project {
                         p.original_volume = v as f32;
                     }
                 }
+                "keyframe" => {
+                    let mut it = value.split_whitespace();
+                    let frame = it.next().and_then(|f| f.parse::<usize>().ok());
+                    let v: Vec<f32> = it.by_ref().take(5).filter_map(|n| n.parse().ok()).filter(|n: &f32| n.is_finite()).collect();
+                    let ease = it.next().and_then(Ease::from_name).unwrap_or_default();
+                    if let (Some(frame), &[yaw, pitch, roll, fov, depth]) = (frame, v.as_slice()) {
+                        keyframes.push(Keyframe::new(frame, View { yaw, pitch, roll, fov, depth, ..View::NORMAL }, ease));
+                    }
+                }
                 _ => {
                     if let (Some(a), Some(b)) = (key.parse::<usize>().ok(), value.parse::<usize>().ok())
                         && a < b
@@ -166,6 +192,7 @@ impl Project {
             }
         }
         p.music = music;
+        p.keyframes = keyframes.into_iter().collect();
         p.segments.sort_by_key(|s| s.start);
         p
     }
@@ -184,6 +211,10 @@ impl Project {
         }
         if self.original_volume != default.original_volume {
             text += &format!("original_volume {}\n", self.original_volume);
+        }
+        for k in self.keyframes.iter() {
+            let v = k.view;
+            text += &format!("keyframe {} {} {} {} {} {} {}\n", k.frame, v.yaw, v.pitch, v.roll, v.fov, v.depth, k.ease.name());
         }
         text
     }
@@ -305,5 +336,20 @@ mod tests {
             grid: Some(BeatGrid { bpm: 124.5, anchor: 0.317, beats_per_bar: 4 }),
         });
         assert_eq!(Project::parse(&p.to_text()), p);
+    }
+
+    #[test]
+    fn keyframes_round_trip_exactly() {
+        let mut p = Project::default();
+        p.keyframes.set(300, View { yaw: -37.123_456, pitch: -12.5, roll: 3.25, fov: 87.654_32, ..View::NORMAL });
+        p.keyframes.set(10, View::PLANET);
+        let i = p.keyframes.set(120, View { depth: 0.333_333_34, ..View::PLANET }.with_depth(0.333_333_34));
+        p.keyframes.set_ease(i, Ease::Hold);
+        let text = p.to_text();
+        assert_eq!(Project::parse(&text), p, "{text}");
+        // Lines this version can't read are skipped; a missing ease is smooth.
+        let q = Project::parse("keyframe 5 1 2 3 90 0\nkeyframe 7 1 2 x 90 0 hold\nkeyframe nan\n");
+        assert_eq!(q.keyframes.len(), 1);
+        assert_eq!((q.keyframes[0].frame, q.keyframes[0].ease, q.keyframes[0].view.fov), (5, Ease::Smooth, 90.0));
     }
 }

@@ -73,9 +73,11 @@ pub fn lens_uniforms(calib: &Calibration, fit: &calibrate::SeamFit) -> [LensUnif
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Projection {
+    /// A virtual camera inside the sphere, [`View::depth`] behind its centre:
+    /// from a normal flat view (depth 0) to the tiny-planet look (depth 1).
     Perspective,
+    /// The whole sphere unwrapped into one 2:1 image.
     Equirect,
-    TinyPlanet,
 }
 
 /// Lenses cross-fade over `[MAX_THETA - margin - width, MAX_THETA - margin]`.
@@ -83,17 +85,17 @@ const BLEND_MARGIN_DEG: f64 = 5.0;
 const BLEND_WIDTH_DEG: f64 = 10.0;
 
 impl Uniforms {
-    pub fn new(lenses: [LensUniform; 2], view_to_body: Mat3, aspect: f32, projection: Projection, fov_deg: f32, srgb: bool) -> Self {
-        let (mode, scale) = match projection {
-            Projection::Perspective => (0.0, (fov_deg.to_radians() / 2.0).tan()),
-            Projection::Equirect => (1.0, 1.0),
-            Projection::TinyPlanet => (2.0, (fov_deg.to_radians() / 4.0).tan()),
+    /// For `view` (its projection, zoom and depth) seen through `view_to_body`.
+    pub fn new(lenses: [LensUniform; 2], view_to_body: Mat3, aspect: f32, view: &View, srgb: bool) -> Self {
+        let (mode, scale, depth) = match view.projection {
+            Projection::Perspective => (0.0, view.scale(), view.depth.clamp(0.0, 1.0)),
+            Projection::Equirect => (1.0, 1.0, 0.0),
         };
         let (end, width) = (calib::MAX_THETA_DEG - BLEND_MARGIN_DEG, BLEND_WIDTH_DEG);
         Self {
             view: rows(view_to_body),
             params: [aspect, scale, mode, if srgb { 1.0 } else { 0.0 }],
-            blend: [(end as f32).to_radians(), (width as f32).to_radians(), 0.0, 0.0],
+            blend: [(end as f32).to_radians(), (width as f32).to_radians(), 0.0, depth],
             grade: [[0.0; 4]; 4],
             seam: [[0.0; 4]; 4],
             lenses,
@@ -180,34 +182,79 @@ pub struct View {
     pub roll: f32,
     /// Vertical field of view in degrees (unused for equirect).
     pub fov: f32,
+    /// How far behind the sphere's centre the virtual camera sits, in sphere
+    /// radii (0..=1, perspective only). 0 is a normal lens, which keeps
+    /// straight lines straight; 1 is the stereographic projection, which
+    /// wraps the ground into a tiny planet when looking down. In between the
+    /// picture bends progressively, like an ever wider fisheye.
+    pub depth: f32,
 }
 
 impl View {
-    pub fn default_for(projection: Projection) -> Self {
-        match projection {
-            Projection::Perspective => View { projection, yaw: 0.0, pitch: 0.0, roll: 0.0, fov: 100.0 },
-            Projection::Equirect => View { projection, yaw: 0.0, pitch: 0.0, roll: 0.0, fov: 360.0 },
-            Projection::TinyPlanet => View { projection, yaw: 0.0, pitch: -90.0, roll: 0.0, fov: 250.0 },
+    /// A regular flat camera view, looking ahead.
+    pub const NORMAL: View = View { projection: Projection::Perspective, yaw: 0.0, pitch: 0.0, roll: 0.0, fov: 100.0, depth: 0.0 };
+    /// Tiny planet: looking straight down from the stereographic depth.
+    pub const PLANET: View = View { projection: Projection::Perspective, yaw: 0.0, pitch: -90.0, roll: 0.0, fov: 250.0, depth: 1.0 };
+    /// The whole sphere unwrapped.
+    pub const EQUIRECT: View = View { projection: Projection::Equirect, yaw: 0.0, pitch: 0.0, roll: 0.0, fov: 360.0, depth: 0.0 };
+
+    /// Whether this is the planet end of the depth range rather than the normal one.
+    pub fn is_planet(&self) -> bool {
+        self.projection == Projection::Perspective && self.depth >= 0.5
+    }
+
+    /// The preset this view is a variation of: [`View::NORMAL`],
+    /// [`View::PLANET`] or [`View::EQUIRECT`].
+    pub fn preset(&self) -> View {
+        match self.projection {
+            Projection::Equirect => View::EQUIRECT,
+            Projection::Perspective if self.is_planet() => View::PLANET,
+            Projection::Perspective => View::NORMAL,
         }
+    }
+
+    /// Half the height of the image plane, where a ray at angle θ from the
+    /// view axis lands at `sin θ / (depth + cos θ)`: the shader's zoom scale.
+    pub fn scale(&self) -> f32 {
+        let half = (self.fov / 2.0).to_radians();
+        half.sin() / (self.depth + half.cos())
+    }
+
+    /// The same view with its field of view set so that [`View::scale`] is `s`.
+    pub fn with_scale(self, s: f32) -> Self {
+        // sin a − s·cos a = s·depth  ⇒  a = atan s + asin(s·depth / √(1 + s²)).
+        let half = s.atan() + (s * self.depth / (1.0 + s * s).sqrt()).clamp(-1.0, 1.0).asin();
+        Self { fov: 2.0 * half.to_degrees(), ..self }
     }
 
     /// The same view with its vertical extent scaled by `k` (< 1 shows a
     /// centred part of it), e.g. to render just the part of the screen
     /// inside an export frame that doesn't span its full height.
     pub fn scaled_vertically(self, k: f32) -> Self {
-        let fov = match self.projection {
-            Projection::Perspective => 2.0 * (k * (self.fov.to_radians() / 2.0).tan()).atan(),
-            Projection::TinyPlanet => 4.0 * (k * (self.fov.to_radians() / 4.0).tan()).atan(),
-            Projection::Equirect => return self,
-        };
-        Self { fov: fov.to_degrees(), ..self }
+        match self.projection {
+            Projection::Perspective => self.with_scale(self.scale() * k),
+            Projection::Equirect => self,
+        }
     }
 
+    /// The same view at another depth, zoomed so the centre of the picture
+    /// keeps its size (the field of view changes instead), within range.
+    pub fn with_depth(self, depth: f32) -> Self {
+        let v = Self { depth: depth.clamp(0.0, 1.0), ..self }.with_scale(self.scale());
+        let range = v.fov_range();
+        Self { fov: v.fov.clamp(*range.start(), *range.end()), ..v }
+    }
+
+    /// Useful fields of view: up to 30° short of the widest the projection
+    /// can show (180° at depth 0, 360° at depth 1).
     pub fn fov_range(&self) -> std::ops::RangeInclusive<f32> {
         match self.projection {
-            Projection::Perspective => 20.0..=150.0,
+            Projection::Perspective => {
+                let d = self.depth.clamp(0.0, 1.0);
+                let widest = 2.0 * (-d).acos().to_degrees();
+                (20.0 + 40.0 * d)..=(widest - 30.0)
+            }
             Projection::Equirect => 360.0..=360.0,
-            Projection::TinyPlanet => 60.0..=330.0,
         }
     }
 
@@ -296,7 +343,7 @@ impl Scene {
 
     pub fn uniforms(&self, frame: usize, view: &View, horizon: Horizon, smoothing: Smoothing, aspect: f32, srgb: bool) -> Uniforms {
         let base = self.stabilizer.as_ref().map_or_else(|| calib::rot_x(0.0), |s| s.view_base(frame, horizon, smoothing));
-        let mut u = Uniforms::new(self.lenses, calib::mul(base, view.to_body()), aspect, view.projection, view.fov, srgb);
+        let mut u = Uniforms::new(self.lenses, calib::mul(base, view.to_body()), aspect, view, srgb);
         u.seam = self.seam;
         u
     }
@@ -540,5 +587,70 @@ impl Gpu {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn depth_spans_the_normal_and_planet_projections() {
+        // Depth 0 is the rectilinear tan(fov / 2) and depth 1 the stereographic tan(fov / 4).
+        for fov in [20.0f32, 90.0, 150.0] {
+            let v = View { fov, ..View::NORMAL };
+            assert!(close(v.scale(), (fov.to_radians() / 2.0).tan()));
+        }
+        for fov in [60.0f32, 250.0, 330.0] {
+            let v = View { fov, ..View::PLANET };
+            assert!(close(v.scale(), (fov.to_radians() / 4.0).tan()));
+        }
+    }
+
+    #[test]
+    fn scale_and_field_of_view_convert_both_ways() {
+        for depth in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let range = View { depth, ..View::NORMAL }.fov_range();
+            for i in 0..=10 {
+                let fov = range.start() + (range.end() - range.start()) * i as f32 / 10.0;
+                let v = View { fov, depth, ..View::NORMAL };
+                assert!(close(v.with_scale(v.scale()).fov, fov), "depth {depth}, fov {fov}");
+                assert!(v.scale() > 0.0 && v.scale().is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn scaling_vertically_matches_the_frame() {
+        // Half the height shows the middle half of the image plane.
+        let v = View { fov: 120.0, depth: 0.6, ..View::NORMAL };
+        assert!(close(v.scaled_vertically(0.5).scale(), v.scale() * 0.5));
+        assert!(close(v.scaled_vertically(1.0).fov, v.fov));
+        assert_eq!(View::EQUIRECT.scaled_vertically(0.5), View::EQUIRECT);
+    }
+
+    #[test]
+    fn changing_depth_keeps_the_centre_and_a_useful_field_of_view() {
+        let planet = View::PLANET;
+        let normal = planet.with_depth(0.0);
+        assert!(close(normal.scale(), planet.scale()));
+        assert!(normal.fov_range().contains(&normal.fov));
+        assert!(close(normal.with_depth(1.0).fov, planet.fov), "and back");
+        // At the edges the field of view is limited to the range instead.
+        let wide = View { fov: 330.0, ..View::PLANET }.with_depth(0.0);
+        assert_eq!(wide.fov, *wide.fov_range().end());
+    }
+
+    #[test]
+    fn presets() {
+        assert_eq!(View { yaw: 40.0, depth: 0.3, ..View::NORMAL }.preset(), View::NORMAL);
+        assert_eq!(View { depth: 0.7, ..View::NORMAL }.preset(), View::PLANET);
+        assert_eq!(View::EQUIRECT.preset(), View::EQUIRECT);
+        assert_eq!(View::NORMAL.fov_range(), 20.0..=150.0);
+        assert_eq!(View::PLANET.fov_range(), 60.0..=330.0);
     }
 }

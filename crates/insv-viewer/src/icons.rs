@@ -23,6 +23,13 @@ pub enum Icon {
     Keyboard,
     Info,
     Film,
+    /// Add a keyframe: a diamond with a plus.
+    KeyframeAdd,
+    /// Remove the keyframe here: a filled diamond with a minus.
+    KeyframeRemove,
+    /// Go to the previous / next keyframe.
+    KeyframePrev,
+    KeyframeNext,
 }
 
 /// Draws `icon` into `rect` (a square) in `color`.
@@ -105,6 +112,23 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_filled(at(0.5, 0.3), w * 0.9, color);
             painter.line_segment([at(0.5, 0.44), at(0.5, 0.74)], stroke);
         }
+        Icon::KeyframeAdd | Icon::KeyframeRemove => {
+            let pts = vec![at(0.5, 0.04), at(0.96, 0.5), at(0.5, 0.96), at(0.04, 0.5)];
+            if icon == Icon::KeyframeAdd {
+                painter.add(Shape::closed_line(pts, stroke));
+                painter.line_segment([at(0.5, 0.3), at(0.5, 0.7)], stroke);
+            } else {
+                painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+            }
+            let inner = if icon == Icon::KeyframeAdd { color } else { style::PANEL };
+            painter.line_segment([at(0.3, 0.5), at(0.7, 0.5)], Stroke::new(w, inner));
+        }
+        Icon::KeyframePrev | Icon::KeyframeNext => {
+            let flip = |p: Pos2| if icon == Icon::KeyframeNext { Pos2::new(rect.left() + rect.right() - p.x, p.y) } else { p };
+            painter.add(Shape::convex_polygon(vec![flip(at(0.04, 0.5)), flip(at(0.36, 0.2)), flip(at(0.36, 0.8))], color, Stroke::NONE));
+            let diamond = vec![flip(at(0.7, 0.2)), flip(at(1.0, 0.5)), flip(at(0.7, 0.8)), flip(at(0.4, 0.5))];
+            painter.add(Shape::closed_line(diamond, stroke));
+        }
         Icon::Film => {
             let r = Rect::from_min_max(at(0.1, 0.12), at(0.9, 0.88));
             painter.rect_stroke(r, 2.0, stroke, egui::StrokeKind::Middle);
@@ -140,6 +164,43 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, size: f32) -> egui::Response {
             style::TEXT_WEAK
         };
         paint(ui.painter(), Rect::from_center_size(rect.center(), egui::vec2(size, size)), icon, color);
+    }
+    response
+}
+
+/// A button with an icon and a label, filled with the accent colour when
+/// `active`. Shows just the icon when the label doesn't fit in `ui`.
+pub fn labeled_button(ui: &mut egui::Ui, icon: Icon, text: &str, active: bool) -> egui::Response {
+    let icon_size = 14.0;
+    let font = egui::FontId::proportional(13.0);
+    let text_width = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x;
+    // Leaves room for what follows on the row (the next button, the frame number).
+    let with_text = text_width + icon_size + 30.0 <= ui.available_width() - 170.0;
+    let width = if with_text { text_width + icon_size + 30.0 } else { icon_size + 16.0 };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let fill = match (active, enabled, response.hovered()) {
+            (_, false, _) => style::RAISED.gamma_multiply(0.6),
+            (true, _, true) => style::ACCENT_HOVER,
+            (true, _, false) => style::ACCENT,
+            (false, _, true) => style::HOVER,
+            (false, _, false) => style::RAISED,
+        };
+        ui.painter().rect_filled(rect, 6.0, fill);
+        let color = if !enabled {
+            style::TEXT_FAINT
+        } else if active || response.hovered() {
+            Color32::WHITE
+        } else {
+            style::TEXT
+        };
+        let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + 8.0 + icon_size / 2.0, rect.center().y), egui::vec2(icon_size, icon_size));
+        paint(ui.painter(), icon_rect, icon, color);
+        if with_text {
+            let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+            ui.painter().galley(egui::pos2(icon_rect.right() + 7.0, rect.center().y - galley.size().y / 2.0), galley, color);
+        }
     }
     response
 }

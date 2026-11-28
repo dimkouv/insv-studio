@@ -8,7 +8,7 @@ use insv::{
 };
 use insv_decode::encode::Codec;
 use insv_export::{Layout, Progress, Project, Quality, Soundtrack, Transition, VideoSettings, project};
-use insv_render::{Filter, Projection, Scene, View};
+use insv_render::{Filter, Scene, View};
 
 use crate::trim::{parse_range, parse_time};
 
@@ -54,17 +54,26 @@ pub struct Args {
     #[arg(short, long = "range")]
     ranges: Vec<String>,
     /// Look direction in degrees, relative to the camera (or its heading with --horizon level).
-    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-    yaw: f32,
-    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-    pitch: f32,
-    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-    roll: f32,
+    /// Any of the framing options (--yaw, --pitch, --roll, --fov, --depth, --mode) replaces the editor's keyframes with
+    /// this fixed view.
+    #[arg(long, allow_hyphen_values = true)]
+    yaw: Option<f32>,
+    #[arg(long, allow_hyphen_values = true)]
+    pitch: Option<f32>,
+    #[arg(long, allow_hyphen_values = true)]
+    roll: Option<f32>,
     /// Vertical field of view in degrees.
     #[arg(long)]
     fov: Option<f32>,
-    #[arg(long, value_enum, default_value_t = Mode::Perspective)]
-    mode: Mode,
+    /// Virtual camera depth, 0 (normal lens) to 1 (tiny-planet projection).
+    #[arg(long)]
+    depth: Option<f32>,
+    /// perspective (default) or planet.
+    #[arg(long, value_enum)]
+    mode: Option<Mode>,
+    /// Ignore the keyframes set in the editor (a fixed view, as given by the framing options).
+    #[arg(long)]
+    no_keyframes: bool,
     #[arg(long, value_enum, default_value_t = HorizonArg::Off)]
     horizon: HorizonArg,
     /// Camera-shake smoothing: off, low, medium, high or max.
@@ -133,18 +142,20 @@ pub struct Args {
 pub fn run(a: Args) -> Result<()> {
     let file = Arc::new(Insv::open(&a.file)?);
     let scene = Scene::calibrated(&file)?;
-    let projection = match a.mode {
-        Mode::Perspective => Projection::Perspective,
-        Mode::Planet => Projection::TinyPlanet,
+    let mut view = match a.mode.unwrap_or(Mode::Perspective) {
+        Mode::Perspective => View { fov: 90.0, ..View::NORMAL },
+        Mode::Planet => View::PLANET,
     };
-    let mut view = View::default_for(projection);
-    view.yaw = a.yaw;
-    view.pitch += a.pitch;
-    view.roll = a.roll;
-    view.fov = a.fov.unwrap_or(match projection {
-        Projection::TinyPlanet => view.fov,
-        _ => 90.0,
-    });
+    view.yaw = a.yaw.unwrap_or(0.0);
+    view.pitch += a.pitch.unwrap_or(0.0);
+    view.roll = a.roll.unwrap_or(0.0);
+    if let Some(depth) = a.depth {
+        view = view.with_depth(depth);
+    }
+    if let Some(fov) = a.fov {
+        view.fov = fov;
+    }
+    let fixed_view = a.no_keyframes || [a.yaw, a.pitch, a.roll, a.fov, a.depth].iter().any(Option::is_some) || a.mode.is_some();
     let horizon = match a.horizon {
         HorizonArg::Off => Horizon::Off,
         HorizonArg::Level => Horizon::Level,
@@ -215,6 +226,10 @@ pub fn run(a: Args) -> Result<()> {
     }
     settings.transition = project.transition;
     settings.transition_s = project.transition_s;
+    if !fixed_view && !project.keyframes.is_empty() {
+        println!("framing: {} keyframes from the editor (any framing option or --no-keyframes uses a fixed view instead)", project.keyframes.len());
+        settings.keyframes = project.keyframes.clone();
+    }
     let song = match &project.music {
         Some(m) => {
             let t = std::time::Instant::now();

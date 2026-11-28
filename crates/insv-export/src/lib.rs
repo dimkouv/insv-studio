@@ -2,6 +2,7 @@
 //! 9:16 perspective view for Sequences), hardware-encode it and mux it with the
 //! mixed soundtrack (camera audio and/or a song).
 
+pub mod keyframes;
 pub mod project;
 
 use std::{
@@ -33,11 +34,15 @@ use insv_decode::{
     encode::{Codec, Encoder, EncoderConfig},
 };
 use insv_render::{Filter, Offscreen, Post, Scene, View, wgpu};
+pub use keyframes::{Ease, Keyframe, Keyframes};
 pub use project::Project;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct VideoSettings {
+    /// The framing, unless there are keyframes.
     pub view: View,
+    /// Keyframed framing: when there are any, they set the view of every frame.
+    pub keyframes: Keyframes,
     pub horizon: Horizon,
     pub smoothing: Smoothing,
     pub width: u32,
@@ -60,6 +65,14 @@ pub struct VideoSettings {
     pub frame_step: usize,
 }
 
+impl VideoSettings {
+    /// The view of source frame `frame`: from the keyframes if there are
+    /// any, else the fixed view.
+    pub fn view_at(&self, frame: usize) -> View {
+        self.keyframes.view_at(frame as f64).unwrap_or(self.view)
+    }
+}
+
 /// The smallest whole-number step that brings `fps` to 60 fps or less
 /// (100 → 50, 120 → 60), which is what video platforms play. Frames are
 /// dropped evenly, so the result plays at normal speed.
@@ -72,6 +85,7 @@ impl VideoSettings {
     pub fn vertical(view: View, horizon: Horizon, smoothing: Smoothing) -> Self {
         Self {
             view,
+            keyframes: Keyframes::default(),
             horizon,
             smoothing,
             width: 1080,
@@ -496,7 +510,7 @@ pub fn export_video(
     let aspect = w as f32 / h as f32;
     let uniforms = |frame: usize| {
         scene
-            .uniforms(frame, &settings.view, settings.horizon, settings.smoothing, aspect, false)
+            .uniforms(frame, &settings.view_at(frame), settings.horizon, settings.smoothing, aspect, false)
             .with_supersampling(settings.supersample)
             .with_filter(settings.filter, settings.filter_strength, [1.0, 1.0])
     };
