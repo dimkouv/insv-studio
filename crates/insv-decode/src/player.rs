@@ -203,10 +203,18 @@ impl DecodeLoop {
                 Some(Command::Seek { index, generation: g }) => {
                     generation = g;
                     target = index;
-                    // Continue from the current position when seeking a little forward;
-                    // otherwise restart from the keyframe.
+                    // When the target is ahead and no keyframe lies in between, carry on
+                    // decoding towards it, without showing the frames on the way. A
+                    // target already submitted (`next` is the first that isn't) has to be
+                    // decoded again, from the keyframe.
                     let key = self.tracks[0].keyframe_before(index);
-                    if !(next <= index + 1 && next > key) {
+                    if key < next && next <= index {
+                        for (_, out, _) in &mut in_flight {
+                            if *out == Out::Shown {
+                                *out = Out::Skipped;
+                            }
+                        }
+                    } else {
                         if let Err(e) = self.decoders.iter_mut().try_for_each(Decoder::flush) {
                             let _ = self.frames.send(Err(e));
                         }
