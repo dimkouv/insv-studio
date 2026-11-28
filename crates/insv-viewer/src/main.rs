@@ -205,7 +205,8 @@ struct Viewer {
     lanes: Vec<Lane>,
     frame_count: usize,
     fps: f64,
-    scene: Scene,
+    /// Shared with exports, which render with it too.
+    scene: Arc<Scene>,
     srgb: bool,
     horizon: Horizon,
     smoothing: Smoothing,
@@ -319,7 +320,7 @@ impl Viewer {
             lanes: vec![lane],
             frame_count,
             fps,
-            scene,
+            scene: Arc::new(scene),
             srgb,
             horizon: Horizon::Off,
             smoothing: Smoothing::default(),
@@ -401,7 +402,7 @@ impl Viewer {
             return;
         }
         let soundtrack = self.soundtrack();
-        self.job = Some(Job::spawn(self.file.clone(), self.edit.project.segments.clone(), kind, soundtrack, out_dir));
+        self.job = Some(Job::spawn(self.file.clone(), self.scene.clone(), self.edit.project.segments.clone(), kind, soundtrack, out_dir));
     }
 
     /// Exports show what's inside the frame drawn over the view (the view's
