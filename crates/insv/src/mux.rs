@@ -89,11 +89,6 @@ impl Muxer {
         push(self.out.as_mut().unwrap(), &mut self.position, table, data, duration)
     }
 
-    /// Video duration written so far, in the video timescale.
-    pub fn video_duration(&self) -> u64 {
-        self.video.duration()
-    }
-
     /// Writes `moov` (with the encoder's avcC/hvcC payload) and finalises the file.
     pub fn finish(mut self, video_config: &[u8]) -> Result<u64> {
         let (path, tmp) = (self.path.clone(), self.tmp.clone());
@@ -106,11 +101,13 @@ impl Muxer {
             1,
             video_movie,
             (v.width, v.height),
-            mdhd(v.timescale, self.video.duration()),
-            hdlr(b"vide", "VideoHandler"),
-            full_box(b"vmhd", 0, 1, &[0; 8]),
-            visual_stsd(v, video_config),
-            &self.video,
+            Media {
+                mdhd: mdhd(v.timescale, self.video.duration()),
+                hdlr: hdlr(b"vide", "VideoHandler"),
+                header: full_box(b"vmhd", 0, 1, &[0; 8]),
+                stsd: visual_stsd(v, video_config),
+                table: &self.video,
+            },
             None,
         );
         if let Some((spec, table)) = &self.audio {
@@ -124,11 +121,13 @@ impl Muxer {
                 2,
                 audio_movie,
                 (0, 0),
-                mdhd(spec.timescale, table.duration()),
-                hdlr(b"soun", "SoundHandler"),
-                full_box(b"smhd", 0, 0, &[0; 4]),
-                boxed(b"stsd", &spec.stsd),
-                table,
+                Media {
+                    mdhd: mdhd(spec.timescale, table.duration()),
+                    hdlr: hdlr(b"soun", "SoundHandler"),
+                    header: full_box(b"smhd", 0, 0, &[0; 4]),
+                    stsd: boxed(b"stsd", &spec.stsd),
+                    table,
+                },
                 (spec.priming > 0).then_some(spec.priming as u64),
             ));
         }
@@ -194,18 +193,18 @@ fn hdlr(handler: &[u8; 4], name: &str) -> Vec<u8> {
     full_box(b"hdlr", 0, 0, &b)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn trak(
-    id: u32,
-    movie_duration: u64,
-    (width, height): (u32, u32),
+/// A track's media boxes and samples.
+struct Media<'a> {
     mdhd: Vec<u8>,
     hdlr: Vec<u8>,
-    media_header: Vec<u8>,
+    /// `vmhd` or `smhd`.
+    header: Vec<u8>,
     stsd: Vec<u8>,
-    table: &SampleTable,
-    skip: Option<u64>,
-) -> Vec<u8> {
+    table: &'a SampleTable,
+}
+
+/// A `trak` box; `skip` media ticks at the start are hidden with an edit list.
+fn trak(id: u32, movie_duration: u64, (width, height): (u32, u32), media: Media<'_>, skip: Option<u64>) -> Vec<u8> {
     let is_audio = width == 0;
     let mut tkhd = be(&[0, 0, id, 0, movie_duration as u32, 0, 0]);
     tkhd.extend_from_slice(&[0; 4]); // layer, alternate group
@@ -216,11 +215,10 @@ fn trak(
     let tkhd = full_box(b"tkhd", 0, 3, &tkhd);
 
     let dref = full_box(b"dref", 0, 0, &[be(&[1]), full_box(b"url ", 0, 1, &[])].concat());
-    let mut stbl = stsd;
-    stbl.extend(table.boxes());
-    let minf = [media_header, boxed(b"dinf", &dref), boxed(b"stbl", &stbl)].concat();
-    let mdia = [mdhd, hdlr, boxed(b"minf", &minf)].concat();
-    // An edit list starting `skip` media ticks in hides encoder priming.
+    let mut stbl = media.stsd;
+    stbl.extend(media.table.boxes());
+    let minf = [media.header, boxed(b"dinf", &dref), boxed(b"stbl", &stbl)].concat();
+    let mdia = [media.mdhd, media.hdlr, boxed(b"minf", &minf)].concat();
     let edts = skip.map_or(Vec::new(), |skip| {
         let mut elst = be(&[1, movie_duration as u32, skip as u32]);
         elst.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0

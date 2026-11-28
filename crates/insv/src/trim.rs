@@ -14,14 +14,13 @@ use std::{
 
 use crate::{
     Insv, Result, bad,
+    imu::{EXPOSURE_LEN, IMU_SAMPLE_LEN},
     mp4::{Track, be32, boxes, child},
     mp4w::{SampleTable, boxed, put_be, rebuild_children},
     pb::{self, Replacement},
     trailer::{ID_EXPOSURE_0, ID_EXPOSURE_1, ID_IMU, ID_METADATA},
 };
 
-const IMU_SAMPLE_LEN: usize = 20;
-const EXPOSURE_LEN: usize = 16;
 const WRITE_BUFFER: usize = 8 << 20;
 
 #[derive(Debug, Clone)]

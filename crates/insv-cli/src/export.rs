@@ -1,4 +1,8 @@
-use std::{ops::Range, path::PathBuf, sync::Arc};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::Result;
 use clap::ValueEnum;
@@ -58,8 +62,10 @@ pub struct Args {
     /// this fixed view.
     #[arg(long, allow_hyphen_values = true)]
     yaw: Option<f32>,
+    /// Look up (positive) or down (negative) in degrees, from the mode's direction (planet looks straight down).
     #[arg(long, allow_hyphen_values = true)]
     pitch: Option<f32>,
+    /// Rotation of the picture around the view direction, in degrees.
     #[arg(long, allow_hyphen_values = true)]
     roll: Option<f32>,
     /// Vertical field of view in degrees.
@@ -74,14 +80,15 @@ pub struct Args {
     /// Ignore the keyframes set in the editor (a fixed view, as given by the framing options).
     #[arg(long)]
     no_keyframes: bool,
+    /// Horizon levelling from the motion sensor: off, level (heading follows the camera) or lock (fixed heading).
     #[arg(long, value_enum, default_value_t = HorizonArg::Off)]
     horizon: HorizonArg,
     /// Camera-shake smoothing: off, low, medium, high or max.
     #[arg(long, default_value = "low", value_parser = parse_smoothing)]
     smoothing: Smoothing,
+    /// H.264 plays everywhere; HEVC is about half the size for the same quality.
     #[arg(long, value_enum, default_value_t = CodecArg::H264)]
     codec: CodecArg,
-    /// Bitrate in Mbit/s.
     /// Encoder quality preset (bitrate scales with resolution).
     #[arg(long, value_enum, default_value_t = QualityArg::High)]
     quality: QualityArg,
@@ -247,7 +254,7 @@ pub fn run(a: Args) -> Result<()> {
         None => None,
     };
     let soundtrack = Soundtrack::for_sequence(&project, song);
-    let out_dir = a.out.unwrap_or_else(|| a.file.parent().unwrap_or(std::path::Path::new(".")).join("exports"));
+    let out_dir = a.out.unwrap_or_else(|| a.file.parent().unwrap_or(Path::new(".")).join("exports"));
 
     let (labels, ranges): (Vec<String>, Vec<Range<usize>>) = if a.ranges.is_empty() {
         if project.segments.is_empty() {

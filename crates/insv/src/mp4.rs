@@ -39,7 +39,6 @@ pub struct Track {
     pub height: u32,
     pub timescale: u32,
     pub duration: u64,
-    pub sample_count: u32,
     pub samples: Vec<Sample>,
     pub hevc: Option<HevcConfig>,
     /// Raw payload of the `stsd` box (sample descriptions).
@@ -150,7 +149,6 @@ fn parse_trak(trak: &[u8]) -> Result<Track> {
         }
     }
     t.samples = parse_samples(stbl)?;
-    t.sample_count = t.samples.len() as u32;
     Ok(t)
 }
 

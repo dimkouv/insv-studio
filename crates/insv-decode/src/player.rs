@@ -77,10 +77,8 @@ impl Player {
                 tracks.len()
             ))));
         }
-        let mut decoders = Vec::new();
-        for t in &tracks {
-            decoders.push(Decoder::new(t.hevc.as_ref().ok_or(Error::NoHevcConfig)?, t.timescale)?);
-        }
+        let decoder = |t: &Track| Decoder::new(t.hevc.as_ref().ok_or(Error::NoHevcConfig)?, t.timescale);
+        let decoders = [decoder(&tracks[0])?, decoder(&tracks[1])?];
         let frame_count = tracks.iter().map(|t| t.samples.len()).min().unwrap_or(0);
         let fps = tracks[0].samples.len() as f64 / tracks[0].duration_s();
 
@@ -90,10 +88,7 @@ impl Player {
         let player_skip_until = skip_until.clone();
         let thread = std::thread::Builder::new()
             .name("insv-decode".into())
-            .spawn(move || {
-                let decoders: [Decoder; 2] = decoders.try_into().ok().unwrap();
-                DecodeLoop { file, tracks, skip_until, decoders, commands: command_rx, frames: frame_tx }.run()
-            })
+            .spawn(move || DecodeLoop { file, tracks, skip_until, decoders, commands: command_rx, frames: frame_tx }.run())
             .expect("spawning decode thread");
 
         let mut player = Self { commands, frames, skip_until: player_skip_until, generation: 0, frame_count, fps, thread: Some(thread) };

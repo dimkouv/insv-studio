@@ -25,6 +25,7 @@ mod style;
 mod timeline;
 
 use std::{
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -167,7 +168,7 @@ fn main() -> eframe::Result {
             .with_title(window_title(None)),
         ..Default::default()
     };
-    let path = path.map(std::path::PathBuf::from);
+    let path = path.map(PathBuf::from);
     eframe::run_native(
         "INSV Studio",
         options,
@@ -175,7 +176,7 @@ fn main() -> eframe::Result {
     )
 }
 
-fn window_title(path: Option<&std::path::Path>) -> String {
+fn window_title(path: Option<&Path>) -> String {
     match path.and_then(|p| p.file_name()) {
         Some(name) => format!("{} — INSV Studio", name.to_string_lossy()),
         None => "INSV Studio".into(),
@@ -270,7 +271,7 @@ struct Viewer {
 /// in the 16:9 export frame, `INSV_UI_DIALOG=export` opens the export dialog,
 /// `INSV_UI_FRAME=N` shows frame N, `INSV_UI_EXPORT=dir` exports first.
 struct UiTest {
-    path: std::path::PathBuf,
+    path: PathBuf,
     after: Duration,
     play: Option<Mode>,
     started: Instant,
@@ -279,7 +280,7 @@ struct UiTest {
     frame: Option<usize>,
     /// `INSV_UI_EXPORT=dir`: export the segments as one video with the dialog's
     /// defaults into `dir`, then take the screenshot.
-    export: Option<std::path::PathBuf>,
+    export: Option<PathBuf>,
     exporting: bool,
 }
 
@@ -293,7 +294,7 @@ impl UiTest {
             _ => None,
         };
         let frame = std::env::var("INSV_UI_FRAME").ok().and_then(|f| f.parse().ok());
-        let export = std::env::var_os("INSV_UI_EXPORT").map(std::path::PathBuf::from);
+        let export = std::env::var_os("INSV_UI_EXPORT").map(PathBuf::from);
         Some(Self { path, after: Duration::from_millis(after), play, started: Instant::now(), requested: false, frame, export, exporting: false })
     }
 }
@@ -312,7 +313,6 @@ impl Viewer {
         let audio = Output::new(camera_audio).map_err(|e| eprintln!("audio output: {e:#}")).ok();
         let edit = Edit::load(file.path.clone());
         let layout = (u64::MAX, Layout::new(&[], Default::default(), 0));
-        let timeline = timeline::TimelineState::new(edit.project.music.is_some());
 
         let view = View::NORMAL;
         let mut viewer = Self {
@@ -346,7 +346,7 @@ impl Viewer {
             mark_in: None,
             job: None,
             export: Default::default(),
-            timeline,
+            timeline: Default::default(),
             stats: Stats::default(),
             upload_us: Arc::default(),
             error: None,
@@ -396,7 +396,7 @@ impl Viewer {
         Soundtrack::for_sequence(&self.edit.project, self.music.song().cloned())
     }
 
-    fn start_job(&mut self, kind: jobs::Kind, out_dir: std::path::PathBuf) {
+    fn start_job(&mut self, kind: jobs::Kind, out_dir: PathBuf) {
         let needs_segments = !matches!(kind, jobs::Kind::Whole(_));
         if (needs_segments && self.edit.project.segments.is_empty()) || self.job.as_ref().is_some_and(|j| !j.is_finished()) {
             return;
@@ -421,10 +421,6 @@ impl Viewer {
     /// Stabilization needs motion data and does nothing in Horizon Lock.
     fn smoothing_applies(&self) -> bool {
         self.scene.stabilizer.is_some() && self.horizon != Horizon::Lock
-    }
-
-    fn frame_count(&self) -> usize {
-        self.frame_count
     }
 
     /// Whether the keyframes set the view: there are some, and the view
@@ -611,7 +607,7 @@ impl Viewer {
 
     /// Jumps the clip to source frame `index`.
     fn seek(&mut self, index: usize) {
-        let index = index.min(self.frame_count() - 1);
+        let index = index.min(self.frame_count - 1);
         self.lanes[0].seek(index);
         self.lanes[0].clip = None;
         self.clock = index as f64;
@@ -658,7 +654,7 @@ impl Viewer {
             return;
         }
         let at_end = match self.mode {
-            Mode::Clip => self.clock as usize >= self.frame_count() - 1,
+            Mode::Clip => self.clock as usize >= self.frame_count - 1,
             Mode::Sequence => self.sequence_clock as usize + 1 >= self.layout.1.total,
         };
         if playing && at_end {
@@ -710,7 +706,7 @@ impl Viewer {
 
         if self.playing {
             let end = match self.mode {
-                Mode::Clip => (self.frame_count() - 1) as f64,
+                Mode::Clip => (self.frame_count - 1) as f64,
                 Mode::Sequence => self.layout.1.total.saturating_sub(1) as f64,
             };
             // The lane on screen; without a sound card it paces the clock.
@@ -876,9 +872,8 @@ impl Viewer {
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui) {
-        let full = ui.available_rect_before_wrap();
-        let response = ui.allocate_rect(full, Sense::drag());
-        let rect = full;
+        let rect = ui.available_rect_before_wrap();
+        let response = ui.allocate_rect(rect, Sense::drag());
         // The export frame, centred. The view's field of view is the frame's:
         // when the frame is shorter than the screen (16:9 in a narrow window),
         // the screen shows that much more around it.
@@ -962,7 +957,7 @@ impl Viewer {
         }
 
         if self.show_stats {
-            self.paint_stats(ui, full);
+            self.paint_stats(ui, rect);
         }
         self.keyframe_badge(ui, rect);
 
@@ -1096,7 +1091,7 @@ impl eframe::App for Viewer {
             path: &self.file.path,
             segments: &p.segments,
             fps: self.fps,
-            frames: self.frame_count(),
+            frames: self.frame_count,
             sequence_frames: self.layout.1.total,
         };
         let kind = self.export.show(&ctx, source, self.sequence_settings(), &mut transition, self.music.status());

@@ -22,10 +22,7 @@ const RECENT: &str = "recent";
 
 /// Recently opened recordings, newest first.
 pub fn recent() -> Vec<PathBuf> {
-    prefs::file(RECENT)
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .map(|s| s.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect())
-        .unwrap_or_default()
+    prefs::read(RECENT).map(|s| s.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect()).unwrap_or_default()
 }
 
 /// Puts `path` at the top of the recent list.
