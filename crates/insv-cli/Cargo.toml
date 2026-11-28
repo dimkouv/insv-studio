@@ -1,0 +1,23 @@
+[package]
+name = "insv-cli"
+description = "Command-line tools for Insta360 .insv video: inspect, lossless trim, sequence export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.7", features = ["derive"] }
+image = "0.25.10"
+insv = { path = "../insv" }
+insv-audio = { path = "../insv-audio" }
+insv-decode = { path = "../insv-decode" }
+insv-export = { path = "../insv-export" }
+insv-render = { path = "../insv-render" }
+rayon = "1.12.0"
+
+[[bin]]
+name = "insv"
+path = "src/main.rs"

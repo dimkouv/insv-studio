@@ -1,0 +1,32 @@
+[package]
+name = "insv-viewer"
+description = "INSV Studio: view, cut and export Insta360 .insv 360° video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "insv-studio"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts"] }
+# Symbol glyphs used in the UI (♪ ✓ ✗) live in the emoji fonts.
+egui = { version = "0.37.0", default-features = false, features = ["monochrome_emoji_fonts"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+insv = { path = "../insv" }
+insv-audio = { path = "../insv-audio" }
+insv-decode = { path = "../insv-decode" }
+insv-export = { path = "../insv-export" }
+insv-render = { path = "../insv-render" }
+pollster = "1.0.1"
+rfd = { version = "0.17", default-features = false }
+
+# Window system integration and native file dialogs (via the XDG desktop portal) on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["wayland", "x11"] }
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }

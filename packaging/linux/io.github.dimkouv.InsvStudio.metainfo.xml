@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.dimkouv.InsvStudio</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>INSV Studio</name>
+  <developer id="io.github.dimkouv">
+    <name>dimkouv</name>
+  </developer>
+  <summary>View, cut and export Insta360 360° video</summary>
+  <description>
+    <p>
+      INSV Studio opens the dual-lens .insv recordings of Insta360 cameras (developed against the X5), stitches
+      them in real time on the GPU and lets you look around, stabilize, level the horizon, cut segments, add music
+      and export vertical or wide sequences, or lossless .insv cuts.
+    </p>
+    <p>
+      It is an independent project and is not affiliated with or endorsed by Insta360.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.dimkouv.InsvStudio.desktop</launchable>
+  <provides>
+    <binary>insv-studio</binary>
+    <mediatype>video/x-insta360-insv</mediatype>
+  </provides>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Editing a 360° clip</caption>
+      <image>https://raw.githubusercontent.com/dimkouv/insv-studio/main/assets/sample.png</image>
+    </screenshot>
+  </screenshots>
+  <url type="homepage">https://github.com/dimkouv/insv-studio</url>
+  <url type="bugtracker">https://github.com/dimkouv/insv-studio/issues</url>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.0.1" date="2026-11-27">
+      <description><p>First public release.</p></description>
+    </release>
+  </releases>
+</component>

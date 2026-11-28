@@ -1,0 +1,99 @@
+name: Release
+
+# Every push to main publishes a release with the AppImage. Its version is
+# the one in Cargo.toml if that hasn't been released yet, otherwise the next
+# patch version after the latest release (0.0.1 → 0.0.2). Bump the version
+# in Cargo.toml for a minor or major release.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Pick the version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - id: pick
+        run: |
+          base=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          latest=$(git tag -l 'v*' | sed -n 's/^v\([0-9]\+\.[0-9]\+\.[0-9]\+\)$/\1/p' | sort -V | tail -n1)
+          version=$base
+          if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "$base" "$latest" | sort -V | tail -n1)" = "$latest" ]; then
+            version="${latest%.*}.$(( ${latest##*.} + 1 ))"
+          fi
+          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing $version (Cargo.toml: $base, latest release: ${latest:-none})"
+
+  appimage:
+    name: Build the AppImage
+    needs: version
+    runs-on: ubuntu-24.04
+    # Built on Ubuntu 22.04 so it runs on distributions from 2022 on.
+    container: ubuntu:22.04
+    env:
+      INSV_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Git for checkout
+        run: apt-get update -qq && apt-get install -y -qq git ca-certificates
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: FFmpeg build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /opt/insv-build/ffmpeg-*
+          key: ffmpeg-${{ hashFiles('packaging/appimage/build.sh') }}
+      - name: Build
+        run: packaging/appimage/build.sh
+      - name: Checksums
+        run: |
+          cd dist
+          test -f "INSV_Studio-$INSV_VERSION-x86_64.AppImage"
+          sha256sum *.AppImage > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: appimage
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: [version, appimage]
+    runs-on: ubuntu-24.04
+    # Only this job, which runs no build tools, can write to the repository.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: appimage
+          path: dist
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          notes="Install or update with:
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sh
+          \`\`\`
+
+          or download the AppImage below, make it executable (\`chmod +x\`) and run it."
+          gh release create "v$VERSION" dist/*.AppImage dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "INSV Studio $VERSION" --notes "$notes" --generate-notes --latest

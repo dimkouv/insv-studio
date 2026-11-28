@@ -1,0 +1,15 @@
+[package]
+name = "insv-ffmpeg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Minimal FFmpeg (libavcodec / libavformat / libswresample) bindings for the Linux backend, generated against the system headers"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+thiserror = "2.0.21"
+
+[build-dependencies]
+bindgen = "0.72"
+pkg-config = "0.3"

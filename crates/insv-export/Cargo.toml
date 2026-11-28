@@ -1,0 +1,14 @@
+[package]
+name = "insv-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+insv = { path = "../insv" }
+insv-decode = { path = "../insv-decode" }
+insv-render = { path = "../insv-render" }
+insv-audio = { path = "../insv-audio" }

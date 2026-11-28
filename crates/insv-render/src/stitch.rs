@@ -1,0 +1,165 @@
+//! Stitching and the per-frame seam analysis behind it (see `seam.wgsl`):
+//! the lenses use the footage-calibrated geometry (see [`crate::calibrate`])
+//! at a distance of infinity, their exposure and colour are matched across
+//! the seam, and where they still disagree one lens is shown rather than a
+//! ghost of both (see `view.wgsl`).
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Seam analysis grid (must match `common.wgsl`).
+pub const COLS: u32 = 512;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Params {
+    reset: f32,
+    pad: [f32; 3],
+}
+
+/// Resources for the seam analysis of one frame source.
+pub(crate) struct Analysis {
+    pub gains_view: wgpu::TextureView,
+    gains: wgpu::Texture,
+    gains_next: wgpu::Texture,
+    targets: [wgpu::TextureView; PASSES],
+    pipelines: [wgpu::RenderPipeline; PASSES],
+    inputs: [wgpu::BindGroup; PASSES],
+    params: wgpu::Buffer,
+    /// Frame index analysed last (`usize::MAX`: none).
+    last: AtomicUsize,
+}
+
+const COLOUR: usize = 0;
+const REDUCE: usize = 1;
+const PASSES: usize = 2;
+
+impl Analysis {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, view_layout: &wgpu::BindGroupLayout) -> Self {
+        let texture = |label, format, width, height, extra: wgpu::TextureUsages| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | extra,
+                view_formats: &[],
+            })
+        };
+        use wgpu::{TextureFormat as F, TextureUsages as U};
+        let stats = texture("seam colour", F::Rgba32Float, COLS, 2, U::empty());
+        let gains = texture("seam gains", F::Rgba32Float, 2, 1, U::COPY_DST);
+        let gains_next = texture("seam gains next", F::Rgba32Float, 2, 1, U::COPY_SRC);
+        // Identity colour correction until measured.
+        let identity: [f32; 8] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        queue.write_texture(
+            gains.as_image_copy(),
+            bytemuck::cast_slice(&identity),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32), rows_per_image: Some(1) },
+            gains.size(),
+        );
+        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("seam params"),
+            size: size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("seam"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let input = |t: &wgpu::Texture| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("seam input"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view(t)) },
+                ],
+            })
+        };
+        // The colour pass reads no input (but its bind group needs a texture
+        // other than its target); the reduction reads its statistics.
+        let unused = texture("unused input", F::Rgba32Float, 1, 1, U::empty());
+        let inputs = [input(&unused), input(&stats)];
+
+        let source = format!("{}\n{}", include_str!("common.wgsl"), include_str!("seam.wgsl"));
+        let shader =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("seam"), source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("seam"),
+            bind_group_layouts: &[Some(view_layout), Some(&layout)],
+            ..Default::default()
+        });
+        let pipeline = |entry, format: F| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(format.into())],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipelines = [pipeline("fs_colour", F::Rgba32Float), pipeline("fs_reduce", F::Rgba32Float)];
+        let targets = [view(&stats), view(&gains_next)];
+        Self { gains_view: view(&gains), gains, gains_next, targets, pipelines, inputs, params, last: AtomicUsize::new(usize::MAX) }
+    }
+
+    /// Records the analysis of the current frame (`index`), whose lens
+    /// textures are bound in `view_group`.
+    pub fn record(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, view_group: &wgpu::BindGroup, index: usize) {
+        let last = self.last.swap(index, Ordering::Relaxed);
+        // Temporal smoothing only across consecutive frames (re-analysing the
+        // same frame, e.g. while paused, refines it).
+        let reset = last == usize::MAX || index < last || index > last + 2;
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&Params { reset: if reset { 1.0 } else { 0.0 }, pad: [0.0; 3] }));
+        let run = |encoder: &mut wgpu::CommandEncoder, pass: usize, width: u32, height: u32| {
+            let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets[pass],
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            p.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+            p.set_pipeline(&self.pipelines[pass]);
+            p.set_bind_group(0, view_group, &[]);
+            p.set_bind_group(1, &self.inputs[pass], &[]);
+            p.draw(0..3, 0..1);
+        };
+        run(encoder, COLOUR, COLS, 2);
+        run(encoder, REDUCE, 2, 1);
+        encoder.copy_texture_to_texture(self.gains_next.as_image_copy(), self.gains.as_image_copy(), self.gains.size());
+    }
+}

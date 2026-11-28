@@ -1,0 +1,129 @@
+// Renders a view of the sphere straight from the two fisheye NV12 frames:
+// screen pixel → view ray → camera-body ray → per-lens ray → Mei projection →
+// sample + colour matching + YUV→RGB → feathered blend across the seam.
+// Prefixed with common.wgsl.
+
+// View-space ray (x right, y down, z forward); w = 0 outside the projection.
+fn view_ray(ndc: vec2f) -> vec4f {
+    let aspect = u.params.x;
+    let s = u.params.y;
+    let mode = u32(u.params.z);
+    let p = vec2f(ndc.x * aspect, -ndc.y);
+    if mode == 0u {
+        return vec4f(normalize(vec3f(p * s, 1.0)), 1.0);
+    }
+    if mode == 1u {
+        let k = min(PI * 0.5, PI / aspect);
+        let lon = p.x * k;
+        let lat = -p.y * k;
+        if abs(lon) > PI || abs(lat) > PI * 0.5 {
+            return vec4f(0.0);
+        }
+        return vec4f(cos(lat) * sin(lon), -sin(lat), cos(lat) * cos(lon), 1.0);
+    }
+    // Stereographic ("tiny planet" when looking down).
+    let q = p * s;
+    let r2 = dot(q, q);
+    return vec4f(vec3f(2.0 * q, 1.0 - r2) / (1.0 + r2), 1.0);
+}
+
+// Returns (rgb * weight, weight) for lens `k` seeing `ray`.
+fn sample_lens(k: u32, luma: texture_2d<f32>, chroma: texture_2d<f32>, ray: vec3f) -> vec4f {
+    let hit = project(u.lens[k], ray);
+    let theta = acos(clamp(hit.d.z, -1.0, 1.0));
+    let w = clamp((u.blend.x - theta) / u.blend.y, 0.0, 1.0);
+    if w <= 0.0 || !hit.ok {
+        return vec4f(0.0);
+    }
+    let yc = match_colour(k, vec3f(textureSampleLevel(luma, samp, hit.uv, 0.0).r, textureSampleLevel(chroma, samp, hit.uv, 0.0).rg - 0.5));
+    let y = yc.x;
+    let c = yc.yz;
+    // Full-range BT.709.
+    let rgb = vec3f(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
+    return vec4f(rgb * w, w);
+}
+
+fn srgb_to_linear(c: vec3f) -> vec3f {
+    return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+}
+
+fn shade(ndc: vec2f) -> vec3f {
+    let r = view_ray(ndc);
+    if r.w == 0.0 {
+        return vec3f(0.0);
+    }
+    let body = vec3f(dot(u.view0.xyz, r.xyz), dot(u.view1.xyz, r.xyz), dot(u.view2.xyz, r.xyz));
+    let a = sample_lens(0u, luma0, chroma0, body);
+    let b = sample_lens(1u, luma1, chroma1, body);
+    var wa = a.w;
+    var wb = b.w;
+    if wa > 0.0 && wb > 0.0 {
+        // Where the lenses disagree (something only one of them sees, or too
+        // close to line up), favour one lens instead of mixing a ghost.
+        let diff = length(a.rgb / wa - b.rgb / wb);
+        let p = 1.0 + 12.0 * smoothstep(0.06, 0.2, diff);
+        wa = pow(wa, p);
+        wb = pow(wb, p);
+    }
+    let total = wa + wb;
+    if total <= 0.0 {
+        return vec3f(0.0);
+    }
+    let rgb = (select(vec3f(0.0), a.rgb / a.w, a.w > 0.0) * wa + select(vec3f(0.0), b.rgb / b.w, b.w > 0.0) * wb) / total;
+    return clamp(rgb, vec3f(0.0), vec3f(1.0));
+}
+
+fn luma(c: vec3f) -> f32 {
+    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
+}
+
+// The filter's look, on gamma-encoded RGB; `ndc` places the vignette.
+fn grade(c0: vec3f, ndc: vec2f) -> vec3f {
+    let strength = u.grade1.w;
+    if strength <= 0.0 {
+        return c0;
+    }
+    var c = c0 * exp2(u.grade0.x);
+    let t = u.grade1.x;
+    let tint = u.grade1.y;
+    c *= vec3f(1.0 + 0.12 * t + 0.04 * tint, 1.0 - 0.06 * tint, 1.0 - 0.12 * t + 0.04 * tint);
+    c = clamp(c, vec3f(0.0), vec3f(1.0));
+    let k = u.grade0.y;
+    if k >= 0.0 {
+        c = mix(c, c * c * (3.0 - 2.0 * c), k);
+    } else {
+        c = mix(c, vec3f(0.5), -k * 0.5);
+    }
+    let l = luma(c);
+    c += u.grade2.rgb * (1.0 - smoothstep(0.0, 0.6, l)) + u.grade3.rgb * smoothstep(0.4, 1.0, l);
+    c = mix(vec3f(luma(c)), c, u.grade0.z);
+    c = u.grade0.w + c * (1.0 - u.grade0.w);
+    let v = length(ndc * vec2f(u.grade2.w, u.grade3.w));
+    c *= 1.0 - u.grade1.z * smoothstep(0.55, 1.45, v);
+    return mix(c0, clamp(c, vec3f(0.0), vec3f(1.0)), strength);
+}
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4f {
+    // One output pixel in NDC, for supersampling.
+    let dx = dpdx(in.ndc);
+    let dy = dpdy(in.ndc);
+    var rgb: vec3f;
+    if u.blend.z > 0.5 {
+        // 4× rotated-grid supersampling: anti-aliases fine detail and the
+        // seam where the fisheye is minified.
+        var o = array(vec2f(0.125, 0.375), vec2f(-0.375, 0.125), vec2f(0.375, -0.125), vec2f(-0.125, -0.375));
+        rgb = vec3f(0.0);
+        for (var i = 0; i < 4; i++) {
+            rgb += shade(in.ndc + dx * o[i].x + dy * o[i].y);
+        }
+        rgb *= 0.25;
+    } else {
+        rgb = shade(in.ndc);
+    }
+    rgb = grade(rgb, in.ndc);
+    if u.params.w > 0.5 {
+        rgb = srgb_to_linear(rgb);
+    }
+    return vec4f(rgb, 1.0);
+}

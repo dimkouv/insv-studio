@@ -1,0 +1,31 @@
+# Changelog
+
+## 0.0.1 — first public release
+
+INSV Studio views, cuts and exports Insta360 `.insv` 360° video on Linux, distributed as an AppImage for x86-64
+distributions from about 2022 on (Ubuntu 22.04, Debian 12, Fedora 36 and newer).
+Install or update it with `curl -fsSL https://raw.githubusercontent.com/dimkouv/insv-studio/main/install.sh | sh`.
+
+- Real-time playback of the X5's dual-lens recordings, stitched on the GPU (Vulkan), with per-clip lens
+  calibration and colour matching across the seam; perspective, 360° and tiny-planet views.
+- Stabilization and horizon levelling from the camera's motion sensor; 10 colour filters.
+- Cutting with a clip timeline and a sequence timeline; music with loudness normalization and beat detection; cuts
+  snap to bars and beats; undo/redo. Edits are saved next to the recording (or in
+  `~/.local/share/insv-studio/projects/` when that folder is read-only).
+- Exports: the whole recording, lossless `.insv` cuts, one video per segment, or one merged video with cuts,
+  cross-fades or fades through black; 9:16 or 16:9 up to 4K, H.264 or HEVC, with mixed AAC sound. Exports show
+  exactly the bright frame of the view. High-frame-rate clips export at up to 60 fps by default (100 → 50 fps,
+  normal speed) or at their full rate; a hardware encoder that can't handle a size falls back to the CPU.
+- A start screen with recent recordings; Clip / Sequence playback with Home to go back to the start; a layout that
+  keeps every control reachable at small window sizes.
+- Hardened against damaged or crafted files: malformed MP4 indexes are errors, never crashes; songs open only
+  from local files.
+- Hardware decoding and encoding through VAAPI (Intel, AMD), with automatic fallback to the CPU (FFmpeg software
+  decoding, x264/x265).
+- Damaged recordings play and export: undecodable frames repeat the previous frame and damaged audio packets
+  become silence, keeping sound in sync.
+- Files that can't be opened explain why in the window, with *Open another file…*.
+- Command-line tool `insv` (also `INSV_Studio-….AppImage insv …`): `inspect`, lossless `trim`, video `export`.
+
+Known limitations: only dual-track `.insv` recordings (tested on the X5); removing the card while one of its
+recordings is open crashes the app; exports run at about 2× real time on integrated graphics.

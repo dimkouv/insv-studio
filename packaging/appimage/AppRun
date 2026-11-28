@@ -1,0 +1,16 @@
+#!/bin/sh
+# INSV Studio AppImage entry point.
+#   INSV_Studio.AppImage [file.insv]     the editor
+#   INSV_Studio.AppImage insv <args>     the command-line tool (insv --help)
+#
+# No LD_LIBRARY_PATH here: linuxdeploy sets RUNPATH on the binaries and the
+# bundled libraries, which is enough to find them. LD_LIBRARY_PATH would be
+# inherited by everything the app starts (the file manager behind "Show
+# files", and the media player that opens from there), which would then load
+# the bundled FFmpeg over the system's and fail to start.
+HERE="$(dirname "$(readlink -f "$0")")"
+if [ "${1:-}" = "insv" ] || [ "${1:-}" = "cli" ]; then
+    shift
+    exec "$HERE/usr/bin/insv" "$@"
+fi
+exec "$HERE/usr/bin/insv-studio" "$@"

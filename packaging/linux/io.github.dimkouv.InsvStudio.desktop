@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=INSV Studio
+GenericName=360° Video Editor
+Comment=View, cut and export Insta360 .insv 360° video
+Exec=insv-studio %f
+Icon=io.github.dimkouv.InsvStudio
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=video/x-insta360-insv;
+Keywords=insta360;360;insv;sequence;stitch;video;editor;
+StartupNotify=true
+StartupWMClass=io.github.dimkouv.InsvStudio

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="video/x-insta360-insv">
+    <comment>Insta360 360° video</comment>
+    <sub-class-of type="video/mp4"/>
+    <generic-icon name="video-x-generic"/>
+    <glob pattern="*.insv"/>
+    <glob pattern="*.INSV"/>
+  </mime-type>
+</mime-info>
