@@ -21,9 +21,10 @@ struct Uniforms {
     view0: vec4f,
     view1: vec4f,
     view2: vec4f,
-    // aspect, zoom scale, mode (0 perspective, 1 equirect, 2 stereographic), output is sRGB
+    // aspect, zoom scale, mode (0 perspective, 1 equirect), output is sRGB
     params: vec4f,
-    // blend end angle (rad), blend width (rad), supersample (0/1)
+    // blend end angle (rad), blend width (rad), supersample (0/1), perspective
+    // depth (0 normal … 1 stereographic)
     blend: vec4f,
     // Colour grade: exposure, contrast, saturation, fade | temperature, tint,
     // vignette, strength | shadow tint, 1 / frame width | highlight tint, 1 / frame height

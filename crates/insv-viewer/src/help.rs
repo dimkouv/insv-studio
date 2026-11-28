@@ -26,6 +26,15 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "Keyframes",
+        &[
+            ("K", "Add a keyframe with the current view"),
+            ("⇧K", "Remove the keyframe at the playhead"),
+            ("⇧← / ⇧→", "Previous / next keyframe"),
+            ("Drag a diamond", "Move a keyframe in time"),
+        ],
+    ),
+    (
         "View",
         &[
             ("Drag", "Look around"),

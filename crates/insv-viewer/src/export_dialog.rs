@@ -159,7 +159,10 @@ impl ExportDialog {
             }
             if self.target != Target::Insv {
                 ui.add_space(2.0);
-                let mut notes = vec![format!("Framing, horizon and stabilization come from the current view (the bright {ratio} area)")];
+                let mut notes = vec![match base.keyframes.len() {
+                    0 => format!("Framing, horizon and stabilization come from the current view (the bright {ratio} area)"),
+                    n => format!("The framing follows your {n} keyframe{}; horizon and stabilization come from the current settings", if n == 1 { "" } else { "s" }),
+                }];
                 if base.filter != insv_render::Filter::None {
                     notes.push(format!("{} colour ({:.0}%)", base.filter.name(), base.filter_strength * 100.0));
                 }

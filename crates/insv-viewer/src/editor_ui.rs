@@ -11,6 +11,7 @@ use crate::{
     Mode, Viewer,
     app::Request,
     icons::{self, Icon},
+    keyframe_ui::{Lane, Placement, TrackScale},
     keys, style,
 };
 
@@ -46,7 +47,9 @@ impl Viewer {
                     }
                 });
                 ui.add_enabled_ui(self.edit.can_undo(), |ui| {
-                    if icons::button(ui, Icon::Undo, 18.0).on_hover_text(keys("Undo the last change to segments, music or volumes (⌘Z)")).clicked()
+                    if icons::button(ui, Icon::Undo, 18.0)
+                        .on_hover_text(keys("Undo the last change to segments, keyframes, music or volumes (⌘Z)"))
+                        .clicked()
                     {
                         self.edit.undo();
                     }
@@ -120,6 +123,8 @@ impl Viewer {
                     self.set_playing(true);
                 }
             }
+            ui.add_space(14.0);
+            self.keyframe_controls(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new(format!("frame {}", self.current_index())).monospace().color(style::TEXT_FAINT))
                     .on_hover_text("Frame number in the recording.");
@@ -132,15 +137,19 @@ impl Viewer {
     }
 
     /// The whole recording as a track: segments, lossless lead-ins, the in
-    /// mark and the playhead. Click or drag to scrub.
+    /// mark, keyframes and the playhead. Click or drag to scrub.
     fn clip_track(&mut self, ui: &mut egui::Ui) {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), TRACK_HEIGHT), Sense::click_and_drag());
         let last = (self.frame_count() - 1).max(1);
         let pad = 8.0;
-        let x_of = |frame: f64| egui::lerp(rect.left() + pad..=rect.right() - pad, (frame / last as f64) as f32);
-        let frame_at = |x: f32| (((x - rect.left() - pad) / (rect.width() - 2.0 * pad)).clamp(0.0, 1.0) * last as f32).round() as usize;
+        let scale = TrackScale { left: rect.left() + pad, width: rect.width() - 2.0 * pad, last };
+        let x_of = |frame: f64| scale.x(frame);
+        let frame_at = |x: f32| scale.frame(x);
 
-        if let Some(pos) = response.interact_pointer_pos() {
+        let (x, frame) = (|f: usize| Some(scale.x(f as f64)), |x: f32| scale.frame(x));
+        let keys = Placement { lane: Lane::Clip, rect: rect.expand(2.0), x: &x, frame: &frame };
+        let on_keyframe = self.keyframe_input(ui, &response, &keys);
+        if let Some(pos) = response.interact_pointer_pos().filter(|_| !on_keyframe) {
             let target = frame_at(pos.x);
             if response.drag_started() || (response.clicked() && !self.scrubbing) {
                 self.scrubbing = response.dragged();
@@ -155,7 +164,7 @@ impl Viewer {
                 self.clock = target as f64;
             }
         }
-        if response.drag_stopped() {
+        if response.drag_stopped() && !on_keyframe {
             self.scrubbing = false;
             self.seek(self.clock as usize);
         }
@@ -176,11 +185,11 @@ impl Viewer {
         if let Some(i) = self.mark_in {
             painter.vline(x_of(i as f64), rect.y_range(), Stroke::new(2.0, style::WARN));
         }
-        if let Some(pos) = response.hover_pos() {
+        if let Some(pos) = response.hover_pos().filter(|_| !on_keyframe) {
             let f = frame_at(pos.x);
             painter.vline(x_of(f as f64), bar.y_range(), Stroke::new(1.0, Color32::from_white_alpha(90)));
             response.clone().on_hover_text_at_pointer(format!(
-                "{}  ·  frame {f}\nClick or drag to move the playhead. Teal bars are your segments; their faint lead-in is what a lossless .insv cut also has to include (it starts on a keyframe).",
+                "{}  ·  frame {f}\nClick or drag to move the playhead. Teal bars are your segments; their faint lead-in is what a lossless .insv cut also has to include (it starts on a video keyframe). Gold diamonds are view keyframes.",
                 style::timecode(f as f64 / self.fps)
             ));
         }
@@ -191,6 +200,7 @@ impl Viewer {
         let x = x_of(at);
         painter.vline(x, rect.top() + 4.0..=rect.bottom() - 4.0, Stroke::new(2.0, Color32::WHITE));
         painter.circle_filled(egui::pos2(x, rect.top() + 5.0), 4.5, Color32::WHITE);
+        self.paint_keyframes(painter, &response, &keys, bar.center().y, 6.0);
     }
 
     pub(crate) fn go_to_start(&mut self) {
@@ -219,6 +229,7 @@ impl Viewer {
             }
             style::section(ui, "Audio", |ui| self.audio_controls(ui));
             style::section(ui, "View", |ui| self.view_controls(ui));
+            style::section(ui, "Keyframes", |ui| self.keyframes_section(ui));
             style::section(ui, "Motion", |ui| self.motion_controls(ui));
             style::section(ui, "Picture", |ui| self.picture_controls(ui));
         });
@@ -360,21 +371,21 @@ impl Viewer {
     }
 
     fn view_controls(&mut self, ui: &mut egui::Ui) {
-        let mut projection = self.view.projection;
+        let mut preset = self.view.preset();
         if style::segmented(
             ui,
-            &mut projection,
+            &mut preset,
             &[
-                (Projection::Perspective, "Normal", "A regular flat camera view. Drag to look around, scroll to zoom. (1)"),
-                (Projection::Equirect, "360°", "The whole sphere unwrapped into one flat 2:1 image, the way 360° players store it. (2)"),
+                (View::NORMAL, "Normal", "A regular flat camera view. Drag to look around, scroll to zoom. (1)"),
+                (View::EQUIRECT, "360°", "The whole sphere unwrapped into one flat 2:1 image, the way 360° players store it. (2)"),
                 (
-                    Projection::TinyPlanet,
+                    View::PLANET,
                     "Planet",
                     "Tiny planet: looks straight down and wraps the ground into a little globe. Zoom out for a rounder planet. (3)",
                 ),
             ],
         ) {
-            self.view = View::default_for(projection);
+            self.view = preset;
         }
         if self.view.projection != Projection::Equirect {
             let range = self.view.fov_range();
@@ -387,6 +398,19 @@ impl Viewer {
                 "°",
                 0,
             );
+            let mut depth = self.view.depth * 100.0;
+            style::slider_row(
+                ui,
+                "Depth",
+                "How far back the virtual camera sits inside the sphere. 0% is a normal lens with straight lines; 100% is the tiny-planet projection. In between the picture bends like a wider and wider fisheye. Keyframes can move between them.",
+                &mut depth,
+                0.0..=100.0,
+                "%",
+                0,
+            );
+            if depth != self.view.depth * 100.0 {
+                self.view = self.view.with_depth(depth / 100.0);
+            }
         }
         style::slider_row(
             ui,
@@ -408,8 +432,8 @@ impl Viewer {
             );
         });
         ui.horizontal(|ui| {
-            if ui.button("Reset view").on_hover_text("Back to the default direction, zoom and tilt.").clicked() {
-                self.view = View::default_for(self.view.projection);
+            if ui.button("Reset view").on_hover_text("Back to the default direction, zoom, depth and tilt.").clicked() {
+                self.view = self.view.preset();
             }
             ui.checkbox(&mut self.show_stats, "Performance").on_hover_text("Show playback statistics in the corner of the view.");
         });
