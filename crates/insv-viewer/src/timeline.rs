@@ -56,9 +56,8 @@ pub struct TimelineState {
     drag: Option<Drag>,
 }
 
-impl TimelineState {
-    pub fn new(has_music: bool) -> Self {
-        let _ = has_music;
+impl Default for TimelineState {
+    fn default() -> Self {
         Self { snap: true, drag: None }
     }
 }
@@ -188,19 +187,13 @@ impl Viewer {
         }
         if kind != insv_export::Transition::Cut {
             let mut seconds = self.edit.project.transition_s;
-            let r = style::slider_row(
-                ui,
-                "Duration",
-                "Length of each transition. Short segments limit it to half their length.",
-                &mut seconds,
-                0.2..=2.0,
-                " s",
-                1,
-            );
+            let (about, range) = (export_dialog::TRANSITION_LENGTH_ABOUT, export_dialog::TRANSITION_LENGTHS);
+            let r = style::slider_row(ui, "Duration", about, &mut seconds, range, " s", 1);
             self.gesture(&r, |p| p.transition_s = seconds);
         }
         ui.label(egui::RichText::new(format!("Sequence length {}", style::timecode(self.layout.1.total as f64 / self.fps))).color(style::TEXT_WEAK));
     }
+
     /// Applies a slider's change as part of one undo step per drag.
     fn gesture(&mut self, r: &egui::Response, f: impl FnOnce(&mut Project)) {
         if r.changed() {

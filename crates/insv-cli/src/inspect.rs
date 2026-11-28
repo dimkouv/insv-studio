@@ -16,7 +16,7 @@ pub fn run(path: &Path, raw_meta: bool) -> Result<()> {
 
     println!("\nTracks");
     for t in &f.tracks {
-        let fps = t.sample_count as f64 / t.duration_s();
+        let fps = t.samples.len() as f64 / t.duration_s();
         println!(
             "  #{} {} {:<8} {:>4}x{:<4} {:>5} samples  {:6.3}s  {:6.3} /s  ({})",
             t.id,
@@ -24,7 +24,7 @@ pub fn run(path: &Path, raw_meta: bool) -> Result<()> {
             fourcc(&t.codec),
             t.width,
             t.height,
-            t.sample_count,
+            t.samples.len(),
             t.duration_s(),
             fps,
             t.handler_name

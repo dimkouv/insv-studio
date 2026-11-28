@@ -27,11 +27,7 @@ fn main() {
     let rots: Vec<Mat3> = (0..2).map(|i| calib.lenses[i].body_to_lens(i)).collect();
     let mut eq: Vec<Vec<f32>> = Vec::new();
     while eq.len() < n_frames {
-        let Some(f) = player.try_next() else {
-            std::thread::yield_now();
-            continue;
-        };
-        let f = f.unwrap();
+        let f = player.next().expect("the decoder stopped").unwrap();
         let small: Vec<(Vec<f32>, usize)> = f
             .lenses
             .iter()

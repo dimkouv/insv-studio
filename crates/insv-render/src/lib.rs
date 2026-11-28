@@ -559,11 +559,11 @@ impl Gpu {
     /// (resized to it: frames can be full or preview size).
     pub fn set_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: Arc<DecodedFrame>) {
         self.frame = frame.index;
-        let imported: Option<Vec<[wgpu::Texture; 2]>> = frame.lenses.iter().map(|lens| zero_copy::import(device, lens)).collect();
+        let [lens0, lens1] = &frame.lenses;
+        let imported = zero_copy::import(device, lens0).and_then(|a| Some([a, zero_copy::import(device, lens1)?]));
         self.zero_copy = imported.is_some();
         match imported {
             Some(textures) => {
-                let textures: [[wgpu::Texture; 2]; 2] = textures.try_into().ok().unwrap();
                 self.active = Some(Self::bind_group(device, &self.layout, &self.uniforms, &self.sampler, &textures, &self.analysis));
                 self.keep_alive.push_back(frame);
                 while self.keep_alive.len() > KEEP_ALIVE {

@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn full_scale_sine_is_about_minus_3_lufs() {
+    fn full_scale_stereo_sine_reads_0_lufs() {
         let pcm: Vec<f32> = (0..RATE as usize * 5)
             .flat_map(|i| {
                 let s = (i as f32 * 997.0 * std::f32::consts::TAU / RATE as f32).sin();

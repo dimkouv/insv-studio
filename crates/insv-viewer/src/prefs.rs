@@ -25,7 +25,8 @@ pub fn write(name: &str, text: &str) {
     }
 }
 
-fn read(name: &str) -> Option<String> {
+/// The config file `name`'s contents, if it exists.
+pub fn read(name: &str) -> Option<String> {
     std::fs::read_to_string(file(name)?).ok()
 }
 

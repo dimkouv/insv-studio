@@ -19,6 +19,43 @@ use crate::{
 /// Height of the clip timeline track.
 const TRACK_HEIGHT: f32 = 34.0;
 
+const HORIZONS: [(Horizon, &str, &str); 3] = [
+    (
+        Horizon::Off,
+        "Off",
+        "Raw footage: the view tilts, rolls and turns with the camera.\n\nThe most immersive and intense look: banking turns, flips and \
+         tumbles are all on screen, but it can be hard to watch for long. (H cycles modes)",
+    ),
+    (
+        Horizon::Level,
+        "Level",
+        "Keeps the horizon straight using the camera's motion sensors, while the view still follows where you're heading (smoothed).\n\n\
+         Best for most footage: riding, driving, skiing, walking. The world stays upright while the view turns with you. (H)",
+    ),
+    (
+        Horizon::Lock,
+        "Lock",
+        "Keeps the horizon straight and the view pointed in one fixed direction, no matter how the camera turns.\n\nPoint it at a landmark \
+         and it stays in frame through turns and spins, while you rotate around inside the picture. Great for showing off rotations and tricks. (H)",
+    ),
+];
+
+const SMOOTHINGS: [(Smoothing, &str, &str); 5] = [
+    (Smoothing::Off, "Off", "No smoothing: the view reacts instantly to every camera movement, including shake."),
+    (
+        Smoothing::Low,
+        "Low",
+        "Removes fine jitter and vibration while staying very responsive. Good for fast action where you want to feel every move. The default.",
+    ),
+    (Smoothing::Medium, "Medium", "Removes the shake from running, bumps and vibration while still following turns closely."),
+    (Smoothing::High, "High", "Very smooth, gliding view. Turns are followed gently, with a little delay."),
+    (
+        Smoothing::Max,
+        "Max",
+        "Ultra smooth, cinematic camera. Quick turns are followed slowly, so the subject can drift in the frame during sharp moves.",
+    ),
+];
+
 impl Viewer {
     /// The top bar: the file on the left; Undo / Redo, help, the sidebar
     /// toggle and Export on the right, laid out first so they always fit.
@@ -66,7 +103,7 @@ impl Viewer {
                     ui.add(egui::Label::new(style::strong(&name).size(14.0)).truncate()).on_hover_text(self.file.path.display().to_string());
                     let info = format!(
                         "{} · {:.0} fps · {}×{} per lens",
-                        style::timecode(self.frame_count() as f64 / self.fps),
+                        style::timecode(self.frame_count as f64 / self.fps),
                         self.fps,
                         self.scene.lens_size,
                         self.scene.lens_size
@@ -102,7 +139,7 @@ impl Viewer {
             }
             ui.add_space(10.0);
             let (now, total) = match self.mode {
-                Mode::Clip => (self.clock.floor() / self.fps, (self.frame_count() - 1) as f64 / self.fps),
+                Mode::Clip => (self.clock.floor() / self.fps, (self.frame_count - 1) as f64 / self.fps),
                 Mode::Sequence => (self.sequence_clock.floor() / self.fps, self.layout.1.total as f64 / self.fps),
             };
             ui.label(egui::RichText::new(style::timecode(now)).monospace().size(14.0).color(style::TEXT));
@@ -141,7 +178,7 @@ impl Viewer {
     /// mark, keyframes and the playhead. Click or drag to scrub.
     fn clip_track(&mut self, ui: &mut egui::Ui) {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), TRACK_HEIGHT), Sense::click_and_drag());
-        let last = (self.frame_count() - 1).max(1);
+        let last = (self.frame_count - 1).max(1);
         let pad = 8.0;
         let scale = TrackScale { left: rect.left() + pad, width: rect.width() - 2.0 * pad, last };
         let x_of = |frame: f64| scale.x(frame);
@@ -459,22 +496,15 @@ impl Viewer {
 
     fn motion_controls(&mut self, ui: &mut egui::Ui) {
         ui.add_enabled_ui(self.scene.stabilizer.is_some(), |ui| {
-            style::combo_row(ui, "horizon", "Horizon", "How the view handles the camera tilting and turning. (H cycles)", &mut self.horizon, &[
-                (Horizon::Off, "Off", "Raw footage: the view tilts, rolls and turns with the camera.\n\nThe most immersive and intense look: banking turns, flips and tumbles are all on screen, but it can be hard to watch for long. (H cycles modes)"),
-                (Horizon::Level, "Level", "Keeps the horizon straight using the camera's motion sensors, while the view still follows where you're heading (smoothed).\n\nBest for most footage: riding, driving, skiing, walking. The world stays upright while the view turns with you. (H)"),
-                (Horizon::Lock, "Lock", "Keeps the horizon straight and the view pointed in one fixed direction, no matter how the camera turns.\n\nPoint it at a landmark and it stays in frame through turns and spins, while you rotate around inside the picture. Great for showing off rotations and tricks. (H)"),
-            ]);
+            let about = "How the view handles the camera tilting and turning. (H cycles)";
+            style::combo_row(ui, "horizon", "Horizon", about, &mut self.horizon, &HORIZONS);
         })
         .response
         .on_disabled_hover_text("This file has no motion-sensor data, so the horizon can't be levelled.");
         ui.add_enabled_ui(self.smoothing_applies(), |ui| {
-            style::combo_row(ui, "smoothing", "Stabilization", "Smooths out camera shake (from running, rough ground, wind or vibration) using the motion sensors. Higher settings are calmer but follow deliberate turns more slowly. (S cycles)", &mut self.smoothing, &[
-                (Smoothing::Off, "Off", "No smoothing: the view reacts instantly to every camera movement, including shake."),
-                (Smoothing::Low, "Low", "Removes fine jitter and vibration while staying very responsive. Good for fast action where you want to feel every move. The default."),
-                (Smoothing::Medium, "Medium", "Removes the shake from running, bumps and vibration while still following turns closely."),
-                (Smoothing::High, "High", "Very smooth, gliding view. Turns are followed gently, with a little delay."),
-                (Smoothing::Max, "Max", "Ultra smooth, cinematic camera. Quick turns are followed slowly, so the subject can drift in the frame during sharp moves."),
-            ]);
+            let about = "Smooths out camera shake (from running, rough ground, wind or vibration) using the motion sensors. \
+                         Higher settings are calmer but follow deliberate turns more slowly. (S cycles)";
+            style::combo_row(ui, "smoothing", "Stabilization", about, &mut self.smoothing, &SMOOTHINGS);
         })
         .response
         .on_disabled_hover_text(if self.scene.stabilizer.is_none() {

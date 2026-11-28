@@ -34,12 +34,7 @@ pub fn run(path: &str, out: &Path, o: Options) -> Result<()> {
 
     let mut player = Player::new(file.clone())?;
     player.seek(frame);
-    let decoded = loop {
-        if let Some(f) = player.try_next() {
-            break f?;
-        }
-        std::thread::yield_now();
-    };
+    let decoded = player.next().ok_or_else(|| anyhow::anyhow!("the decoder stopped"))??;
 
     let (index, decode_time) = (decoded.index, decoded.decode_time);
     let t = Instant::now();
