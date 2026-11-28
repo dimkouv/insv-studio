@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
-use crate::style;
+use crate::{prefs, style};
 
 /// Asks for a recording with the system file dialog.
 pub fn pick_recording() -> Option<PathBuf> {
@@ -17,36 +17,23 @@ pub fn is_recording(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("insv"))
 }
 
-/// `$XDG_CONFIG_HOME/insv-studio/recent` (one path per line, newest first).
-fn recent_file() -> Option<PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(config.join("insv-studio").join("recent"))
-}
+/// The recent list's config file (one path per line, newest first).
+const RECENT: &str = "recent";
 
 /// Recently opened recordings, newest first.
 pub fn recent() -> Vec<PathBuf> {
-    recent_file()
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .map(|s| s.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect())
-        .unwrap_or_default()
+    prefs::read(RECENT).map(|s| s.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect()).unwrap_or_default()
 }
 
 /// Puts `path` at the top of the recent list.
 pub fn remember(path: &Path) {
-    let Some(file) = recent_file() else { return };
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut list = recent();
     list.retain(|p| *p != path);
     list.insert(0, path);
     list.truncate(12);
     let text: String = list.iter().map(|p| format!("{}\n", p.display())).collect();
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(file, text);
+    prefs::write(RECENT, &text);
 }
 
 pub enum Action {

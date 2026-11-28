@@ -296,25 +296,17 @@ impl Motion {
         if norm(sum) < 1e-6 { Quat::IDENTITY } else { Quat::between(UP, normalize(sum)) }
     }
 
-    /// Heading per frame smoothed with a Gaussian of `sigma_frames`.
+    /// Heading per frame smoothed with a Gaussian of `sigma_frames` (the
+    /// first and last headings held beyond the ends).
     pub fn smoothed_heading(&self, sigma_frames: f64) -> Vec<f64> {
-        let n = self.heading.len();
-        let radius = (sigma_frames * 3.0).ceil() as isize;
-        if radius == 0 {
+        let (n, radius) = (self.heading.len(), (sigma_frames * 3.0).ceil() as usize);
+        if radius == 0 || n == 0 {
             return self.heading.clone();
         }
-        (0..n as isize)
-            .map(|i| {
-                let (mut sum, mut weight) = (0.0, 0.0);
-                for k in -radius..=radius {
-                    let j = (i + k).clamp(0, n as isize - 1) as usize;
-                    let w = (-0.5 * (k as f64 / sigma_frames).powi(2)).exp();
-                    sum += self.heading[j] * w;
-                    weight += w;
-                }
-                sum / weight
-            })
-            .collect()
+        let kernel: Vec<f64> = (0..=2 * radius).map(|k| (-0.5 * ((k as f64 - radius as f64) / sigma_frames).powi(2)).exp()).collect();
+        let total: f64 = kernel.iter().sum();
+        let padded: Vec<f64> = (0..n + 2 * radius).map(|j| self.heading[j.saturating_sub(radius).min(n - 1)]).collect();
+        padded.windows(kernel.len()).map(|w| w.iter().zip(&kernel).map(|(h, k)| h * k).sum::<f64>() / total).collect()
     }
 
     /// Orientation per frame with shake removed: a zero-phase (forward then
@@ -387,6 +379,22 @@ mod tests {
         let m = Motion { orientation: vec![q], heading: vec![q.heading()], mount };
         let base = m.view_base(0, Horizon::Off, &m.heading, &m.orientation);
         assert!(close(q.rotate(crate::calib::apply(&base, UP)), UP));
+    }
+
+    #[test]
+    fn heading_smoothing_is_a_gaussian_average() {
+        let heading: Vec<f64> = (0..200).map(|i| (i as f64 * 0.37).sin() + i as f64 * 0.01).collect();
+        let m = Motion { orientation: vec![Quat::IDENTITY; heading.len()], heading: heading.clone(), mount: Quat::IDENTITY };
+        let sigma = 4.0;
+        let smooth = m.smoothed_heading(sigma);
+        for (i, &s) in smooth.iter().enumerate() {
+            // Taps beyond the ends repeat the first or last heading.
+            let taps = (-12..=12)
+                .map(|k: isize| ((i as isize + k).clamp(0, heading.len() as isize - 1) as usize, (-0.5 * (k as f64 / sigma).powi(2)).exp()));
+            let (sum, weight) = taps.fold((0.0, 0.0), |(s, w), (j, k)| (s + heading[j] * k, w + k));
+            assert!((s - sum / weight).abs() < 1e-12, "frame {i}");
+        }
+        assert_eq!(m.smoothed_heading(0.0), heading);
     }
 
     #[test]

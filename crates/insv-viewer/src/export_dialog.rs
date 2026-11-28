@@ -22,20 +22,21 @@ enum Target {
     Insv,
 }
 
+/// Output size.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Resolution {
+enum Size {
     Hd,
     Qhd,
     Uhd,
 }
 
-impl Resolution {
+impl Size {
     /// Width × height, vertical unless `wide`.
-    fn size(self, wide: bool) -> (u32, u32) {
+    fn dimensions(self, wide: bool) -> (u32, u32) {
         let (w, h) = match self {
-            Resolution::Hd => (1080, 1920),
-            Resolution::Qhd => (1440, 2560),
-            Resolution::Uhd => (2160, 3840),
+            Size::Hd => (1080, 1920),
+            Size::Qhd => (1440, 2560),
+            Size::Uhd => (2160, 3840),
         };
         if wide { (h, w) } else { (w, h) }
     }
@@ -44,7 +45,7 @@ impl Resolution {
 pub struct ExportDialog {
     pub open: bool,
     target: Target,
-    resolution: Resolution,
+    size: Size,
     quality: Quality,
     codec: Codec,
     /// Keep high-frame-rate clips at their full rate (else at most 60 fps).
@@ -72,7 +73,7 @@ impl Default for ExportDialog {
         Self {
             open: false,
             target: Target::Joined,
-            resolution: Resolution::Hd,
+            size: Size::Hd,
             quality: Quality::High,
             codec: Codec::H264,
             full_rate: false,
@@ -99,8 +100,8 @@ pub struct Source<'a> {
 impl ExportDialog {
     /// Shows the dialog if open. Returns the job to start and the folder it
     /// saves into when the user confirms. `base` carries the current view,
-    /// horizon, stabilization and colour; `transition` (kind,
-    /// seconds) is the project's and edited in place.
+    /// horizon, stabilization and colour; `transition` (kind, seconds) is the
+    /// project's and edited in place.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -120,79 +121,34 @@ impl ExportDialog {
             self.target = Target::Joined;
         }
         let mut start = None;
-        let modal = egui::Modal::new(egui::Id::unique("export dialog")).frame(egui::Frame::popup(&ctx.style_of(egui::Theme::Dark)).inner_margin(egui::Margin::same(20))).show(ctx, |ui| {
+        let frame = egui::Frame::popup(&ctx.style_of(egui::Theme::Dark)).inner_margin(egui::Margin::same(20));
+        let modal = egui::Modal::new(egui::Id::unique("export dialog")).frame(frame).show(ctx, |ui| {
             ui.set_width(500.0);
             ui.heading("Export");
             ui.add_space(10.0);
-
-            let wide = base.width > base.height;
-            let ratio = if wide { "16:9" } else { "9:16" };
-            let fps = src.fps;
             // The options scroll when the window is short; the footer stays put.
             let max_height = (ctx.content_rect().height() - 230.0).max(160.0);
-            let segments_len = src.segments.iter().map(|s| s.len()).sum::<usize>() as f64 / fps;
-            let count = src.segments.len();
-            let plural = if count == 1 { "" } else { "s" };
-            egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
-            let options = [
-                (Target::Whole, "Whole video".to_string(), format!("The entire recording ({}) as one {ratio} video with its own sound.", style::timecode(src.frames as f64 / fps)), true),
-                (Target::Joined, "Segments, joined".to_string(), format!("Your {count} segment{plural} back to back ({}) as one {ratio} video, with transitions and music.", style::timecode(src.sequence_frames as f64 / fps)), has_segments),
-                (Target::Sequences, "Segments, one video each".to_string(), format!("A separate {ratio} video for each of the {count} segment{plural} ({} in total).", style::timecode(segments_len)), has_segments),
-                (Target::Insv, "Lossless .insv cuts".to_string(), "Exact copies of each segment that stay fully editable in 360° software. No re-encoding; each starts up to 2 s early, on a keyframe.".to_string(), has_segments),
-            ];
-            for (target, title, about, enabled) in options {
-                if self.target_card(ui, target, &title, &about, enabled) {
-                    self.target = target;
-                    self.target_chosen = true;
-                }
-            }
-            if !has_segments {
-                ui.label(egui::RichText::new("Mark segments with I and O to export just the best parts.").color(style::TEXT_FAINT));
-            }
-
-            if self.target != Target::Insv {
-                ui.add_space(8.0);
-                self.video_options(ui, fps, wide);
-            }
-            if self.target == Target::Joined {
-                transition_rows(ui, transition);
-            }
-            if self.target != Target::Insv {
-                ui.add_space(2.0);
-                let mut notes = vec![format!("Framing, horizon and stabilization come from the current view (the bright {ratio} area)")];
-                if base.filter != insv_render::Filter::None {
-                    notes.push(format!("{} colour ({:.0}%)", base.filter.name(), base.filter_strength * 100.0));
-                }
-                match (&music, self.target) {
-                    (MusicStatus::Ready(name), Target::Joined | Target::Sequences) => notes.push(format!("music: {name}")),
-                    (MusicStatus::Missing, Target::Joined | Target::Sequences) => notes.push("the song file is missing, so no music".into()),
-                    _ => {}
-                }
-                ui.label(egui::RichText::new(notes.join(" · ") + ".").color(style::TEXT_FAINT).small());
-            }
-            });
-
+            egui::ScrollArea::vertical()
+                .max_height(max_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.options(ui, &src, &base, transition, &music));
             ui.add_space(8.0);
             self.folder_row(ui, src.path);
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if self.target != Target::Insv {
-                    let seconds = match self.target {
-                        Target::Whole => src.frames as f64 / fps,
-                        Target::Joined => src.sequence_frames as f64 / fps,
-                        _ => segments_len,
-                    };
-                    let (w, h) = self.resolution.size(false);
-                    let out_fps = fps / self.frame_step(fps) as f64;
-                    let mb = self.quality.bitrate(w, h, out_fps) as f64 / 8.0 * seconds / 1e6;
+                    let (w, h) = self.size.dimensions(false);
+                    let out_fps = src.fps / self.frame_step(src.fps) as f64;
+                    let mb = self.quality.bitrate(w, h, out_fps) as f64 / 8.0 * self.seconds(&src) / 1e6;
                     let size = if mb >= 1000.0 { format!("{:.1} GB", mb / 1000.0) } else { format!("{mb:.0} MB") };
                     ui.label(egui::RichText::new(format!("≈ {size}")).color(style::TEXT_WEAK));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let loading = matches!(music, MusicStatus::Loading) && matches!(self.target, Target::Joined | Target::Sequences);
-                    let export = ui.add_enabled(!loading, style::primary_button("Export")).on_disabled_hover_text("Waiting for the song to finish loading.");
+                    let export =
+                        ui.add_enabled(!loading, style::primary_button("Export")).on_disabled_hover_text("Waiting for the song to finish loading.");
                     if export.clicked() {
-                        start = Some((self.job(base, fps, *transition, has_segments), self.out_dir(src.path)));
+                        start = Some((self.job(base, src.fps, *transition, has_segments), self.out_dir(src.path)));
                     }
                     if ui.button("Cancel").clicked() {
                         self.open = false;
@@ -204,6 +160,96 @@ impl ExportDialog {
             self.open = false;
         }
         start
+    }
+
+    /// The scrolling part: what to export and how.
+    fn options(&mut self, ui: &mut egui::Ui, src: &Source<'_>, base: &VideoSettings, transition: &mut (Transition, f32), music: &MusicStatus) {
+        let wide = base.width > base.height;
+        let ratio = if wide { "16:9" } else { "9:16" };
+        self.targets(ui, src, ratio);
+        if src.segments.is_empty() {
+            ui.label(egui::RichText::new("Mark segments with I and O to export just the best parts.").color(style::TEXT_FAINT));
+        }
+        if self.target == Target::Insv {
+            return;
+        }
+        ui.add_space(8.0);
+        self.video_options(ui, src.fps, wide);
+        if self.target == Target::Joined {
+            transition_rows(ui, transition);
+        }
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new(self.notes(base, music, ratio)).color(style::TEXT_FAINT).small());
+    }
+
+    /// A card per export target.
+    fn targets(&mut self, ui: &mut egui::Ui, src: &Source<'_>, ratio: &str) {
+        let has_segments = !src.segments.is_empty();
+        let count = src.segments.len();
+        let plural = if count == 1 { "" } else { "s" };
+        let time = |frames: usize| style::timecode(frames as f64 / src.fps);
+        let segments = src.segments.iter().map(|s| s.len()).sum();
+        let options = [
+            (Target::Whole, "Whole video", format!("The entire recording ({}) as one {ratio} video with its own sound.", time(src.frames)), true),
+            (
+                Target::Joined,
+                "Segments, joined",
+                format!(
+                    "Your {count} segment{plural} back to back ({}) as one {ratio} video, with transitions and music.",
+                    time(src.sequence_frames)
+                ),
+                has_segments,
+            ),
+            (
+                Target::Sequences,
+                "Segments, one video each",
+                format!("A separate {ratio} video for each of the {count} segment{plural} ({} in total).", time(segments)),
+                has_segments,
+            ),
+            (
+                Target::Insv,
+                "Lossless .insv cuts",
+                "Exact copies of each segment that stay fully editable in 360° software. No re-encoding; each starts up to 2 s early, on a keyframe."
+                    .to_string(),
+                has_segments,
+            ),
+        ];
+        for (target, title, about, enabled) in options {
+            if self.target_card(ui, target, title, &about, enabled) {
+                self.target = target;
+                self.target_chosen = true;
+            }
+        }
+    }
+
+    /// Where the framing comes from, and the colour and music the videos get.
+    fn notes(&self, base: &VideoSettings, music: &MusicStatus, ratio: &str) -> String {
+        let mut notes = vec![match base.keyframes.len() {
+            0 => format!("Framing, horizon and stabilization come from the current view (the bright {ratio} area)"),
+            n => format!(
+                "The framing follows your {n} keyframe{}; horizon and stabilization come from the current settings",
+                if n == 1 { "" } else { "s" }
+            ),
+        }];
+        if base.filter != insv_render::Filter::None {
+            notes.push(format!("{} colour ({:.0}%)", base.filter.name(), base.filter_strength * 100.0));
+        }
+        match (music, self.target) {
+            (MusicStatus::Ready(name), Target::Joined | Target::Sequences) => notes.push(format!("music: {name}")),
+            (MusicStatus::Missing, Target::Joined | Target::Sequences) => notes.push("the song file is missing, so no music".into()),
+            _ => {}
+        }
+        notes.join(" · ") + "."
+    }
+
+    /// Length of what the current target exports, in seconds.
+    fn seconds(&self, src: &Source<'_>) -> f64 {
+        let frames = match self.target {
+            Target::Whole => src.frames,
+            Target::Joined => src.sequence_frames,
+            Target::Sequences | Target::Insv => src.segments.iter().map(|s| s.len()).sum(),
+        };
+        frames as f64 / src.fps
     }
 
     /// A selectable card for one export target; `true` when clicked.
@@ -267,8 +313,12 @@ impl ExportDialog {
     }
 
     fn out_dir(&mut self, source: &Path) -> PathBuf {
-        let base = self.base_dir(source);
-        base.join(if self.target == Target::Insv { "trimmed" } else { "exports" })
+        if self.target == Target::Insv { self.base_dir(source).join("trimmed") } else { self.exports_dir(source) }
+    }
+
+    /// Where rendered videos and photos go.
+    pub fn exports_dir(&mut self, source: &Path) -> PathBuf {
+        self.base_dir(source).join("exports")
     }
 
     fn folder_row(&mut self, ui: &mut egui::Ui, source: &Path) {
@@ -290,21 +340,17 @@ impl ExportDialog {
     }
 
     fn video_options(&mut self, ui: &mut egui::Ui, fps: f64, wide: bool) {
-        let size = |r: Resolution| {
-            let (w, h) = r.size(wide);
+        let dimensions = |s: Size| {
+            let (w, h) = s.dimensions(wide);
             format!("{w}×{h}")
         };
-        let hd_about = format!("Full HD ({}): what most platforms and screens play. Fastest. Recommended.", size(Resolution::Hd));
-        let qhd_about = format!("2.5K ({}): extra sharpness where platforms keep it.", size(Resolution::Qhd));
-        let uhd_about = format!("4K ({}): maximum detail; slowest and biggest.", size(Resolution::Uhd));
+        let hd_about = format!("Full HD ({}): what most platforms and screens play. Fastest. Recommended.", dimensions(Size::Hd));
+        let qhd_about = format!("2.5K ({}): extra sharpness where platforms keep it.", dimensions(Size::Qhd));
+        let uhd_about = format!("4K ({}): maximum detail; slowest and biggest.", dimensions(Size::Uhd));
         style::row(ui, "Size", "Output size. Bigger keeps more detail but takes longer and makes bigger files.", |ui| {
-            style::segmented(
-                ui,
-                &mut self.resolution,
-                &[(Resolution::Hd, "1080p", &hd_about), (Resolution::Qhd, "1440p", &qhd_about), (Resolution::Uhd, "4K", &uhd_about)],
-            );
+            style::segmented(ui, &mut self.size, &[(Size::Hd, "1080p", &hd_about), (Size::Qhd, "1440p", &qhd_about), (Size::Uhd, "4K", &uhd_about)]);
         });
-        let (w, h) = self.resolution.size(wide);
+        let (w, h) = self.size.dimensions(wide);
         let out_fps = fps / self.frame_step(fps) as f64;
         let mbps = |q: Quality| q.bitrate(w, h, out_fps) as f64 / 1e6;
         let (standard, high, max) = (
@@ -332,12 +378,8 @@ impl ExportDialog {
         let step = insv_export::frame_step_for(fps);
         if step > 1 {
             let (reduced, full) = (format!("{:.0} fps", fps / step as f64), format!("{fps:.0} fps"));
-            let reduced_about =
-                "Plays at normal speed with every other frame (or fewer) dropped: what most platforms show, as they top out at 60 fps. Recommended."
-                    .to_string();
-            let full_about = "Every frame of the recording: smoothest, e.g. for slowing down later in another editor. Bigger, slower to export, and many platforms convert it down.".to_string();
             style::row(ui, "Frame rate", "Frames per second of the video.", |ui| {
-                style::segmented(ui, &mut self.full_rate, &[(false, &reduced, &reduced_about), (true, &full, &full_about)]);
+                style::segmented(ui, &mut self.full_rate, &[(false, &reduced, REDUCED_RATE_ABOUT), (true, &full, FULL_RATE_ABOUT)]);
             });
         }
         style::row(ui, "Rendering", "Extra rendering work for a cleaner picture.", |ui| {
@@ -352,7 +394,7 @@ impl ExportDialog {
 
     /// The export to run; without segments only the whole video makes sense.
     pub fn job(&self, base: VideoSettings, fps: f64, (transition, transition_s): (Transition, f32), has_segments: bool) -> jobs::Kind {
-        let (width, height) = self.resolution.size(base.width > base.height);
+        let (width, height) = self.size.dimensions(base.width > base.height);
         let frame_step = self.frame_step(fps);
         let settings = VideoSettings {
             width,
@@ -376,6 +418,14 @@ impl ExportDialog {
     }
 }
 
+const REDUCED_RATE_ABOUT: &str =
+    "Plays at normal speed with every other frame (or fewer) dropped: what most platforms show, as they top out at 60 fps. Recommended.";
+const FULL_RATE_ABOUT: &str = "Every frame of the recording: smoothest, e.g. for slowing down later in another editor. Bigger, slower to export, and many platforms convert it down.";
+
+/// Transition lengths in seconds, and what the setting does.
+pub const TRANSITION_LENGTHS: std::ops::RangeInclusive<f32> = 0.2..=2.0;
+pub const TRANSITION_LENGTH_ABOUT: &str = "Length of each transition. Short segments limit it to half their length.";
+
 const TRANSITIONS: [(Transition, &str, &str); 3] = [
     (Transition::Cut, "Cut", "Hard cut: the next segment starts immediately."),
     (
@@ -394,12 +444,7 @@ const TRANSITIONS: [(Transition, &str, &str); 3] = [
 pub fn transition_rows(ui: &mut egui::Ui, (kind, seconds): &mut (Transition, f32)) {
     style::combo_row(ui, "transition", "Transition", "How one segment gives way to the next.", kind, &TRANSITIONS);
     if *kind != Transition::Cut {
-        style::slider_row(
-            ui,
-            "Duration",
-            "Length of each transition. Short segments limit it to half their length.",
-            egui::Slider::new(seconds, 0.2..=2.0).suffix(" s").fixed_decimals(1),
-        );
+        style::slider_row(ui, "Duration", TRANSITION_LENGTH_ABOUT, seconds, TRANSITION_LENGTHS, " s", 1);
     }
 }
 

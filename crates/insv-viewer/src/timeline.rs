@@ -14,6 +14,7 @@ use crate::{
     edit::{Music, Project, Segment},
     export_dialog,
     icons::{self, Icon},
+    keyframe_ui::{Lane, Placement},
     style,
 };
 
@@ -55,9 +56,8 @@ pub struct TimelineState {
     drag: Option<Drag>,
 }
 
-impl TimelineState {
-    pub fn new(has_music: bool) -> Self {
-        let _ = has_music;
+impl Default for TimelineState {
+    fn default() -> Self {
         Self { snap: true, drag: None }
     }
 }
@@ -187,14 +187,13 @@ impl Viewer {
         }
         if kind != insv_export::Transition::Cut {
             let mut seconds = self.edit.project.transition_s;
-            let r = style::row(ui, "Duration", "Length of each transition. Short segments limit it to half their length.", |ui| {
-                ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(60.0);
-                ui.add(egui::Slider::new(&mut seconds, 0.2..=2.0).suffix(" s").fixed_decimals(1))
-            });
+            let (about, range) = (export_dialog::TRANSITION_LENGTH_ABOUT, export_dialog::TRANSITION_LENGTHS);
+            let r = style::slider_row(ui, "Duration", about, &mut seconds, range, " s", 1);
             self.gesture(&r, |p| p.transition_s = seconds);
         }
         ui.label(egui::RichText::new(format!("Sequence length {}", style::timecode(self.layout.1.total as f64 / self.fps))).color(style::TEXT_WEAK));
     }
+
     /// Applies a slider's change as part of one undo step per drag.
     fn gesture(&mut self, r: &egui::Response, f: impl FnOnce(&mut Project)) {
         if r.changed() {
@@ -271,14 +270,14 @@ impl Viewer {
         });
 
         let mut volume = music.volume * 100.0;
-        let r = style::row(
+        let r = style::slider_row(
             ui,
             "Music",
             "Song level. 100% is the loudness streaming and social platforms play at (−14 LUFS); the song is normalized automatically.",
-            |ui| {
-                ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(60.0);
-                ui.add(egui::Slider::new(&mut volume, 0.0..=150.0).suffix("%").fixed_decimals(0))
-            },
+            &mut volume,
+            0.0..=150.0,
+            "%",
+            0,
         );
         self.gesture(&r, |p| {
             if let Some(m) = &mut p.music {
@@ -329,10 +328,7 @@ impl Viewer {
         } else {
             "Level of the camera's own sound in playback and exports."
         };
-        let r = style::row(ui, "Camera sound", about, |ui| {
-            ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(60.0);
-            ui.add(egui::Slider::new(&mut volume, 0.0..=200.0).suffix("%").fixed_decimals(0))
-        });
+        let r = style::slider_row(ui, "Camera sound", about, &mut volume, 0.0..=200.0, "%", 0);
         self.gesture(&r, |p| p.original_volume = volume / 100.0);
     }
 
@@ -343,7 +339,15 @@ impl Viewer {
         let layout = self.layout.1.clone();
         let scale = Scale { left: sequence_rect.left(), width: sequence_rect.width(), total: layout.total as f64, fps: self.fps };
 
-        self.sequence_interaction(ui, &sequence, &layout, scale);
+        // Keyframes along the top of the sequence lane come first.
+        let (key_x, key_frame) = (
+            |f: usize| layout.output_of(f).map(|o| scale.x(o as f64)),
+            |x: f32| layout.frame((scale.frame(x).max(0.0) as usize).min(layout.total.saturating_sub(1))).frame,
+        );
+        let keys = Placement { lane: Lane::Sequence, rect: sequence_rect.with_max_y(sequence_rect.top() + 15.0), x: &key_x, frame: &key_frame };
+        if !self.keyframe_input(ui, &sequence, &keys) {
+            self.sequence_interaction(ui, &sequence, &layout, scale);
+        }
         self.music_interaction(ui, &lane, music_rect, &layout, scale);
         // The interactions may have changed the project.
         self.refresh_layout();
@@ -357,6 +361,9 @@ impl Viewer {
             _ => None,
         };
         paint_sequence(painter, sequence_rect, &layout, scale, boundary, block);
+        let key_x = |f: usize| layout.output_of(f).map(|o| scale.x(o as f64));
+        let keys = Placement { x: &key_x, ..keys };
+        self.paint_keyframes(painter, &sequence, &keys, sequence_rect.top() + 7.0, 4.5);
         self.paint_music(painter, music_rect, &layout, scale);
 
         // Play head across both lanes.

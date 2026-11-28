@@ -10,7 +10,16 @@ fn view_ray(ndc: vec2f) -> vec4f {
     let mode = u32(u.params.z);
     let p = vec2f(ndc.x * aspect, -ndc.y);
     if mode == 0u {
-        return vec4f(normalize(vec3f(p * s, 1.0)), 1.0);
+        // A camera `d` sphere radii behind the centre sees the direction
+        // (q·(d + z), z) at image point q: the unit vector with q = xy / (d + z).
+        // d = 0 is a normal (rectilinear) lens, d = 1 the stereographic
+        // projection ("tiny planet" when looking down); any image point maps
+        // to the part of the sphere with z > -d, so nothing is ever undefined.
+        let d = u.blend.w;
+        let q = p * s;
+        let r2 = dot(q, q);
+        let z = (sqrt(1.0 + r2 * (1.0 - d * d)) - r2 * d) / (1.0 + r2);
+        return vec4f(q * (d + z), z, 1.0);
     }
     if mode == 1u {
         let k = min(PI * 0.5, PI / aspect);
@@ -21,10 +30,7 @@ fn view_ray(ndc: vec2f) -> vec4f {
         }
         return vec4f(cos(lat) * sin(lon), -sin(lat), cos(lat) * cos(lon), 1.0);
     }
-    // Stereographic ("tiny planet" when looking down).
-    let q = p * s;
-    let r2 = dot(q, q);
-    return vec4f(vec3f(2.0 * q, 1.0 - r2) / (1.0 + r2), 1.0);
+    return vec4f(0.0);
 }
 
 // Returns (rgb * weight, weight) for lens `k` seeing `ray`.

@@ -12,7 +12,7 @@ pub struct ImuSample {
     pub gyro: [f32; 3],
 }
 
-const IMU_SAMPLE_LEN: usize = 20;
+pub(crate) const IMU_SAMPLE_LEN: usize = 20;
 
 /// Samples are `t_us u64` + 6 × `u16` with a 0x8000 bias (accel xyz, gyro xyz),
 /// scaled so that ±32768 maps to the full-scale range from the metadata.
@@ -38,7 +38,7 @@ pub struct Exposure {
     pub exposure_s: f64,
 }
 
-const EXPOSURE_LEN: usize = 16;
+pub(crate) const EXPOSURE_LEN: usize = 16;
 
 pub fn parse_exposures(b: &[u8]) -> Result<Vec<Exposure>> {
     if !b.len().is_multiple_of(EXPOSURE_LEN) {

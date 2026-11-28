@@ -1481,6 +1481,7 @@ name = "insv-export"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "image",
  "insv",
  "insv-audio",
  "insv-decode",

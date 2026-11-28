@@ -225,12 +225,51 @@ pub fn segmented_sized<T: PartialEq + Copy>(ui: &mut egui::Ui, width: f32, curre
     changed
 }
 
-/// A slider row whose track fills the remaining width.
-pub fn slider_row(ui: &mut egui::Ui, label: &str, about: &str, slider: egui::Slider<'_>) -> egui::Response {
-    row(ui, label, about, |ui| {
-        ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(60.0);
-        ui.add(slider).on_hover_text(about)
+/// Width of a slider's value box: fits "−180°", "150%" or "2.0 s".
+const VALUE_WIDTH: f32 = 64.0;
+
+/// A labelled slider row: the track and its value box take exactly the rest
+/// of the row (see [`slider`]).
+pub fn slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    about: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+    decimals: usize,
+) -> egui::Response {
+    row(ui, label, about, |ui| slider(ui, value, range, suffix, decimals).on_hover_text(about))
+}
+
+/// A slider filling the rest of the row, with its value (editable) in a box
+/// at the end. Never wider than the space it's given: anything wider would
+/// make the sidebar grow back after the user narrowed it.
+fn slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, suffix: &str, decimals: usize) -> egui::Response {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let speed = (range.end() - range.start()) / 300.0;
+        let height = ui.spacing().interact_size.y;
+        let number = ui
+            .add_sized([VALUE_WIDTH, height], egui::DragValue::new(value).range(range.clone()).suffix(suffix).fixed_decimals(decimals).speed(speed));
+        ui.spacing_mut().slider_width = ui.available_width().max(0.0);
+        let track = ui.add(egui::Slider::new(value, range).show_value(false));
+        track.union(number)
     })
+    .inner
+}
+
+/// Runs `add` in a column exactly as wide as the space left in `ui`; wider
+/// content is clipped instead of widening `ui`. Panels remember the width of
+/// their content, so without this one row a few points too wide would grow
+/// the sidebar a little every frame, undoing the width the user gave it.
+pub fn column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let rect = ui.available_rect_before_wrap();
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()));
+    child.shrink_clip_rect(rect);
+    let r = add(&mut child);
+    let bottom = child.min_rect().bottom().max(rect.top());
+    ui.advance_cursor_after_rect(egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), bottom)));
+    r
 }
 
 /// Seconds as m:ss.cc (or h:mm:ss for long clips).
@@ -240,5 +279,90 @@ pub fn timecode(seconds: f64) -> String {
         format!("{}:{:02}:{:02}", (s / 3600.0) as u32, (s / 60.0) as u32 % 60, s as u32 % 60)
     } else {
         format!("{}:{:05.2}", (s / 60.0) as u32, s % 60.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREEN: egui::Vec2 = egui::vec2(1400.0, 860.0);
+
+    /// Runs one frame of `ui_fn` on a headless context at time `t`.
+    fn frame(ctx: &egui::Context, t: f64, events: Vec<egui::Event>, ui_fn: impl FnMut(&mut egui::Ui)) {
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)), time: Some(t), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, ui_fn);
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn slider_rows_fit_their_width() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        for width in [240.0, 280.0, 330.0, 517.0] {
+            let mut widest = 0.0f32;
+            frame(&ctx, 0.0, vec![], |ui| {
+                let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(width, 400.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                for (mut v, range, suffix, decimals) in
+                    [(-180.0, -180.0..=180.0, "°", 0), (150.0, 0.0..=150.0, "%", 0), (100.0, 0.0..=200.0, "%", 0), (2.0, 0.2..=2.0, " s", 1)]
+                {
+                    slider_row(&mut child, "Camera sound", "", &mut v, range, suffix, decimals);
+                }
+                widest = child.min_rect().width();
+            });
+            assert!(widest <= width + 0.01, "rows {widest} wide in a {width} wide sidebar");
+        }
+    }
+
+    /// The sidebar as the editor shows it, with a row wider than it is.
+    struct Sidebar {
+        ctx: egui::Context,
+        t: f64,
+        width: f32,
+    }
+
+    impl Sidebar {
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.t += 1.0 / 60.0;
+            let mut width = 0.0;
+            frame(&self.ctx, self.t, events, |ui| {
+                let r = egui::Panel::right("sidebar").resizable(true).default_size(330.0).size_range(280.0..=520.0).show(ui, |ui| {
+                    column(ui, |ui| {
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            ui.allocate_exact_size(egui::vec2(ui.available_width() + 4.0, 20.0), egui::Sense::hover());
+                        });
+                    });
+                });
+                width = r.response.rect.width();
+                egui::CentralPanel::default().show(ui, |_| {});
+            });
+            self.width = width;
+        }
+    }
+
+    #[test]
+    fn sidebar_keeps_the_width_it_is_dragged_to() {
+        let mut s = Sidebar { ctx: egui::Context::default(), t: 0.0, width: 0.0 };
+        for _ in 0..30 {
+            s.frame(vec![]);
+        }
+        assert_eq!(s.width, 330.0, "wider content doesn't grow it");
+        let edge = egui::pos2(SCREEN.x - s.width + 2.0, 400.0);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        s.frame(vec![egui::Event::PointerMoved(edge)]);
+        s.frame(vec![button(edge, true)]);
+        for i in 1..=10 {
+            s.frame(vec![egui::Event::PointerMoved(edge + egui::vec2(-12.0 * i as f32, 0.0))]);
+        }
+        let release = edge + egui::vec2(-120.0, 0.0);
+        s.frame(vec![button(release, false)]);
+        let dragged = s.width;
+        assert!((dragged - (SCREEN.x - release.x)).abs() < 1.0, "dragged to {dragged}");
+        for _ in 0..60 {
+            s.frame(vec![]);
+        }
+        assert_eq!(s.width, dragged, "stays where it was dragged");
     }
 }

@@ -21,8 +21,18 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("I", "Mark the start of a segment"),
             ("O", "Mark the end of a segment"),
             ("Delete", "Remove the segment at the playhead"),
+            ("P", "Save a photo of the frame"),
             ("⌘Z", "Undo"),
             ("⇧⌘Z", "Redo"),
+        ],
+    ),
+    (
+        "Keyframes",
+        &[
+            ("K", "Add a keyframe with the current view"),
+            ("⇧K", "Remove the keyframe at the playhead"),
+            ("⇧← / ⇧→", "Previous / next keyframe"),
+            ("Drag a diamond", "Move a keyframe in time"),
         ],
     ),
     (

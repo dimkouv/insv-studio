@@ -61,9 +61,12 @@ audio: camera AAC + song → mix → audio output (the playback clock) | AAC enc
 A few details:
 
 - **Stitching.** The lens calibration stored by the camera is 2–3° off for video, so each clip is first calibrated from its own footage. The lenses are aligned for distant scenery and their brightness and colour are matched across the seam every frame. Where they still disagree, such as something close to the camera, one lens is shown instead of a ghost of both.
+- **Playback resolution.** VAAPI frames are copied from GPU memory to the CPU and back into wgpu, which costs more than decoding them. While playing, frames are halved first (VA-API video processing; a 2×2 mean in the software decoder's conversion), a quarter of the pixels to copy; when playback stops, the frame on screen is decoded again at full size. VideoToolbox frames reach Metal without copies and stay full size.
 - **Exports** are framed like the bright frame in the view. Sound is AAC-LC, 256 kbit/s, 48 kHz stereo, through the same mixer as playback.
 - **Lossless trimming** starts each cut on the keyframe at or before its start (every 2 s on the X5). Frames are bit-identical to the source, and the trailer is rebuilt with the motion and exposure data trimmed to match, so Insta360's software still opens the result.
-- **Edits** are saved next to the recording as `<file>.insv.segments`, or in `~/.local/share/insv-studio/projects/` when that folder is read-only.
+- **Edits** are saved next to the recording as `<file>.insv.segments`, or in `~/.local/share/insv-studio/projects/` when that folder is read-only: segments, transitions, music and keyframes.
+- **Projection.** Normal and tiny-planet views are one projection, a virtual camera `depth` sphere radii behind the centre (0: rectilinear, 1: stereographic), so views can blend between them. Zoom is the field of view of the export frame, not of the window.
+- **Keyframes** pin views to source frames (so they stay with the footage when segments change) and are evaluated per frame by playback and every export (`crates/insv-export/src/keyframes.rs`). Each property follows its own monotone cubic Hermite curve: no overshoot, still at the first and last keyframe, and only stopping in between where the move turns around. Yaw and tilt take the shorter way round; zoom changes in proportion (log scale).
 
 ## Debugging
 

@@ -1,6 +1,6 @@
-//! CPU reference stitcher: one frame → equirectangular image. The real-time
-//! path will run the same maths in a GPU shader; this exists to validate the
-//! lens model and orientation conventions.
+//! CPU reference stitcher: one frame → equirectangular image. The GPU
+//! renderer runs the same maths; this validates the lens model and
+//! orientation conventions independently of it.
 
 use std::{f64::consts::PI, path::Path, process::Command};
 

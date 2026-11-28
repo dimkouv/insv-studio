@@ -4,7 +4,9 @@
 //! frame · 1/2/3: perspective / equirect / tiny planet · H: cycle horizon
 //! off / level / lock · S: cycle stabilization · R: export frame 9:16 / 16:9 ·
 //! I/O: mark segment in/out · Delete: remove segment at playhead ·
-//! ⌘Z / ⇧⌘Z: undo / redo · Tab: sidebar · drag: look around · scroll: zoom.
+//! K / ⇧K: add / remove keyframe · ⇧← / ⇧→: previous / next keyframe ·
+//! P: save a photo · ⌘Z / ⇧⌘Z: undo / redo · Tab: sidebar · drag: look
+//! around · scroll: zoom.
 
 mod app;
 mod edit;
@@ -13,15 +15,18 @@ mod export_dialog;
 mod help;
 mod icons;
 mod jobs;
+mod keyframe_ui;
 mod lane;
 mod music;
 mod open;
+mod prefs;
 mod render;
 mod snapshot;
 mod style;
 mod timeline;
 
 use std::{
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -36,6 +41,7 @@ use insv::{
     motion::{Horizon, Smoothing},
 };
 use insv_audio::{camera::CameraAudio, mix::Program, output::Output};
+use insv_decode::Resolution;
 use insv_export::{Layout, Soundtrack, VideoSettings};
 use insv_render::{Filter, Projection, Scene, View};
 use jobs::Job;
@@ -52,6 +58,14 @@ fn keys(text: &str) -> String {
     }
 }
 
+/// The sidebar's width when first shown, and the widths it can be dragged to.
+const SIDEBAR_WIDTH: f32 = 330.0;
+const SIDEBAR_WIDTHS: std::ops::RangeInclusive<f32> = 280.0..=520.0;
+
+/// Photo sizes: 4K, the largest export size.
+const PHOTO_TALL: (u32, u32) = (2160, 3840);
+const PHOTO_WIDE: (u32, u32) = (3840, 2160);
+
 /// Without audio output, let the clock run at most this many frames ahead of
 /// the decoder before slowing playback down to decoder speed.
 const MAX_CLOCK_LEAD: f64 = 3.0;
@@ -60,7 +74,7 @@ const MAX_CLOCK_LEAD: f64 = 3.0;
 use insv::VERSION;
 /// Desktop application ID (matches the .desktop file and icon names).
 const APP_ID: &str = "io.github.dimkouv.InsvStudio";
-const USAGE: &str = "usage: insv-studio [file.insv] [--snapshot out.png [--frame N] [--mode perspective|equirect|planet] [--horizon off|level|lock] [--smoothing off|low|medium|high|max] [--supersample] [--enhance] [--filter NAME] [--size WxH] [--fov DEG]]";
+const USAGE: &str = "usage: insv-studio [file.insv] [--snapshot out.png [--frame N] [--mode perspective|equirect|planet] [--horizon off|level|lock] [--smoothing off|low|medium|high|max] [--supersample] [--enhance] [--filter NAME] [--size WxH] [--fov DEG] [--depth 0..1]]";
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -83,10 +97,10 @@ fn main() -> eframe::Result {
             eprintln!("{USAGE}");
             std::process::exit(2)
         });
-        let (projection, mut size) = match flag("--mode").map(String::as_str) {
-            None | Some("perspective") => (Projection::Perspective, (1920, 1080)),
-            Some("equirect") => (Projection::Equirect, (3840, 1920)),
-            Some("planet") => (Projection::TinyPlanet, (1080, 1080)),
+        let (mut view, mut size) = match flag("--mode").map(String::as_str) {
+            None | Some("perspective") => (View::NORMAL, (1920, 1080)),
+            Some("equirect") => (View::EQUIRECT, (3840, 1920)),
+            Some("planet") => (View::PLANET, (1080, 1080)),
             Some(m) => {
                 eprintln!("unknown mode {m}\n{USAGE}");
                 std::process::exit(2)
@@ -111,9 +125,11 @@ fn main() -> eframe::Result {
         if let Some((w, h)) = flag("--size").and_then(|s| s.split_once('x')) {
             size = (w.parse().unwrap_or(size.0), h.parse().unwrap_or(size.1));
         }
-        let mut view = View::default_for(projection);
         if let Some(fov) = flag("--fov").and_then(|f| f.parse().ok()) {
             view.fov = fov;
+        }
+        if let Some(depth) = flag("--depth").and_then(|d| d.parse::<f32>().ok()) {
+            view.depth = depth.clamp(0.0, 1.0);
         }
         if let Err(e) = snapshot::run(
             &path,
@@ -157,7 +173,7 @@ fn main() -> eframe::Result {
             .with_title(window_title(None)),
         ..Default::default()
     };
-    let path = path.map(std::path::PathBuf::from);
+    let path = path.map(PathBuf::from);
     eframe::run_native(
         "INSV Studio",
         options,
@@ -165,7 +181,7 @@ fn main() -> eframe::Result {
     )
 }
 
-fn window_title(path: Option<&std::path::Path>) -> String {
+fn window_title(path: Option<&Path>) -> String {
     match path.and_then(|p| p.file_name()) {
         Some(name) => format!("{} — INSV Studio", name.to_string_lossy()),
         None => "INSV Studio".into(),
@@ -195,7 +211,8 @@ struct Viewer {
     lanes: Vec<Lane>,
     frame_count: usize,
     fps: f64,
-    scene: Scene,
+    /// Shared with exports, which render with it too.
+    scene: Arc<Scene>,
     srgb: bool,
     horizon: Horizon,
     smoothing: Smoothing,
@@ -204,6 +221,8 @@ struct Viewer {
 
     mode: Mode,
     playing: bool,
+    /// The resolution of the picture while playing (paused, it's always full).
+    playback: Resolution,
     /// Clip position in source frames.
     clock: f64,
     /// Sequence position in output frames.
@@ -217,7 +236,17 @@ struct Viewer {
     audio_waiting: bool,
     music: music::SongSlot,
 
+    /// The view on screen. With keyframes it follows them, except for a
+    /// change made by hand at a frame without a keyframe (see `loose`).
     view: View,
+    /// Source frame where the view was changed by hand away from the
+    /// keyframes; it's kept until the playhead moves, unless keyed with K.
+    loose: Option<usize>,
+    /// A keyframe whose view is being changed by hand (one undo step), and
+    /// when that last happened.
+    key_edit: Option<(usize, Instant)>,
+    /// Keyframe drags and menus on the timelines.
+    keys: keyframe_ui::KeyState,
     /// Export frame: vertical 9:16 or wide 16:9.
     wide: bool,
     edit: Edit,
@@ -232,10 +261,10 @@ struct Viewer {
     ui_test: Option<UiTest>,
     /// Whether the controls sidebar is shown.
     sidebar: bool,
+    /// Its width, as last set by the user (kept between runs).
+    sidebar_width: f32,
     /// Performance overlay in the viewport corner.
     show_stats: bool,
-    /// Width / height of the view on screen (for export framing).
-    viewport_aspect: f32,
     /// For the app shell: open another file.
     request: Option<app::Request>,
     help: help::Help,
@@ -247,7 +276,7 @@ struct Viewer {
 /// in the 16:9 export frame, `INSV_UI_DIALOG=export` opens the export dialog,
 /// `INSV_UI_FRAME=N` shows frame N, `INSV_UI_EXPORT=dir` exports first.
 struct UiTest {
-    path: std::path::PathBuf,
+    path: PathBuf,
     after: Duration,
     play: Option<Mode>,
     started: Instant,
@@ -256,7 +285,7 @@ struct UiTest {
     frame: Option<usize>,
     /// `INSV_UI_EXPORT=dir`: export the segments as one video with the dialog's
     /// defaults into `dir`, then take the screenshot.
-    export: Option<std::path::PathBuf>,
+    export: Option<PathBuf>,
     exporting: bool,
 }
 
@@ -270,7 +299,7 @@ impl UiTest {
             _ => None,
         };
         let frame = std::env::var("INSV_UI_FRAME").ok().and_then(|f| f.parse().ok());
-        let export = std::env::var_os("INSV_UI_EXPORT").map(std::path::PathBuf::from);
+        let export = std::env::var_os("INSV_UI_EXPORT").map(PathBuf::from);
         Some(Self { path, after: Duration::from_millis(after), play, started: Instant::now(), requested: false, frame, export, exporting: false })
     }
 }
@@ -279,7 +308,8 @@ impl Viewer {
     /// The editor for `file`, already opened and calibrated.
     fn new(rs: &eframe::egui_wgpu::RenderState, file: Arc<Insv>, scene: Scene) -> anyhow::Result<Self> {
         let srgb = render::install(rs, scene.lens_size);
-        let lane = Lane::new(file.clone())?;
+        let playback = prefs::playback_resolution();
+        let lane = Lane::new(file.clone(), playback)?;
         let (frame_count, fps) = (lane.player.frame_count, lane.player.fps);
         let camera_audio = CameraAudio::new(&file).unwrap_or_else(|e| {
             eprintln!("camera audio: {e:#}");
@@ -288,15 +318,14 @@ impl Viewer {
         let audio = Output::new(camera_audio).map_err(|e| eprintln!("audio output: {e:#}")).ok();
         let edit = Edit::load(file.path.clone());
         let layout = (u64::MAX, Layout::new(&[], Default::default(), 0));
-        let timeline = timeline::TimelineState::new(edit.project.music.is_some());
 
-        let view = View::default_for(Projection::Perspective);
+        let view = View::NORMAL;
         let mut viewer = Self {
             file: file.clone(),
             lanes: vec![lane],
             frame_count,
             fps,
-            scene,
+            scene: Arc::new(scene),
             srgb,
             horizon: Horizon::Off,
             smoothing: Smoothing::default(),
@@ -304,6 +333,7 @@ impl Viewer {
             filter_strength: 1.0,
             mode: Mode::Clip,
             playing: false,
+            playback,
             clock: 0.0,
             sequence_clock: 0.0,
             scrubbing: false,
@@ -312,20 +342,23 @@ impl Viewer {
             audio_waiting: false,
             music: Default::default(),
             view,
+            loose: None,
+            key_edit: None,
+            keys: Default::default(),
             wide: false,
             edit,
             layout,
             mark_in: None,
             job: None,
             export: Default::default(),
-            timeline,
+            timeline: Default::default(),
             stats: Stats::default(),
             upload_us: Arc::default(),
             error: None,
             ui_test: UiTest::from_env(),
             sidebar: true,
+            sidebar_width: prefs::sidebar_width().map_or(SIDEBAR_WIDTH, |w| w.clamp(*SIDEBAR_WIDTHS.start(), *SIDEBAR_WIDTHS.end())),
             show_stats: false,
-            viewport_aspect: 16.0 / 9.0,
             request: None,
             help: Default::default(),
         };
@@ -368,25 +401,51 @@ impl Viewer {
         Soundtrack::for_sequence(&self.edit.project, self.music.song().cloned())
     }
 
-    fn start_job(&mut self, kind: jobs::Kind, out_dir: std::path::PathBuf) {
-        let needs_segments = !matches!(kind, jobs::Kind::Whole(_));
+    fn start_job(&mut self, kind: jobs::Kind, out_dir: PathBuf) {
+        let needs_segments = !matches!(kind, jobs::Kind::Whole(_) | jobs::Kind::Photo { .. });
         if (needs_segments && self.edit.project.segments.is_empty()) || self.job.as_ref().is_some_and(|j| !j.is_finished()) {
             return;
         }
         let soundtrack = self.soundtrack();
-        self.job = Some(Job::spawn(self.file.clone(), self.edit.project.segments.clone(), kind, soundtrack, out_dir));
+        self.job = Some(Job::spawn(self.file.clone(), self.scene.clone(), self.edit.project.segments.clone(), kind, soundtrack, out_dir));
     }
 
-    fn sequence_settings(&self) -> VideoSettings {
-        // Exports show what's inside the frame drawn over the view. When that
-        // frame is shorter than the view (16:9 in a narrow window), the
-        // export's vertical field of view is that much narrower.
-        let target = if self.wide { 16.0 / 9.0 } else { 9.0 / 16.0 };
-        let mut view = sequence_view(self.view);
-        if self.view.projection != Projection::Equirect && self.viewport_aspect < target {
-            view = view.scaled_vertically(self.viewport_aspect / target);
+    /// Why there can't be a photo now, if there can't.
+    fn photo_unavailable(&self) -> Option<&'static str> {
+        if self.view.projection == Projection::Equirect {
+            Some("Switch to the Normal or Planet view to frame a photo.")
+        } else if self.job.as_ref().is_some_and(|j| !j.is_finished()) {
+            Some("An export is running; its progress is in the sidebar.")
+        } else {
+            None
         }
-        let mut settings = VideoSettings::vertical(view, self.horizon, self.smoothing);
+    }
+
+    /// The photo's size: the export frame's shape at 4K.
+    fn photo_size(&self) -> (u32, u32) {
+        if self.wide { PHOTO_WIDE } else { PHOTO_TALL }
+    }
+
+    /// Saves the frame on screen as a photo of the bright frame in the view,
+    /// with the colour look, into the exports folder.
+    fn save_photo(&mut self) {
+        if self.photo_unavailable().is_some() {
+            return;
+        }
+        let mut settings = self.sequence_settings();
+        // Exactly the view on screen, also when it was changed by hand between keyframes.
+        settings.keyframes = Default::default();
+        settings.view = self.view;
+        (settings.width, settings.height) = self.photo_size();
+        let out_dir = self.export.exports_dir(&self.file.path);
+        self.start_job(jobs::Kind::Photo { frame: self.current_index(), settings }, out_dir);
+    }
+
+    /// Exports show what's inside the frame drawn over the view (the view's
+    /// field of view is the frame's), animated by the keyframes if any.
+    fn sequence_settings(&self) -> VideoSettings {
+        let mut settings = VideoSettings::vertical(sequence_view(self.view), self.horizon, self.smoothing);
+        settings.keyframes = self.edit.project.keyframes.clone();
         if self.wide {
             (settings.width, settings.height) = (settings.height, settings.width);
         }
@@ -400,8 +459,119 @@ impl Viewer {
         self.scene.stabilizer.is_some() && self.horizon != Horizon::Lock
     }
 
-    fn frame_count(&self) -> usize {
-        self.frame_count
+    /// Whether the keyframes set the view: there are some, and the view
+    /// isn't the 360° overview (which shows the whole sphere instead).
+    fn keyframed(&self) -> bool {
+        !self.edit.project.keyframes.is_empty() && self.view.projection != Projection::Equirect
+    }
+
+    /// The keyframed view of source frame `frame`, if the keyframes set it.
+    fn animated_view(&self, frame: usize) -> Option<View> {
+        self.keyframed().then(|| self.edit.project.keyframes.view_at(frame as f64)).flatten()
+    }
+
+    /// The keyframe the playhead is on, while paused: the one view changes go to.
+    fn current_keyframe(&self) -> Option<usize> {
+        (!self.playing && self.keyframed()).then(|| self.edit.project.keyframes.index_at(self.current_index())).flatten()
+    }
+
+    /// Shows the keyframed view of the frame on screen, unless the view was
+    /// just changed by hand here.
+    fn follow_keyframes(&mut self) {
+        let frame = self.current_index();
+        if !self.keyframed() || (self.loose == Some(frame) && !self.playing) {
+            return;
+        }
+        self.loose = None;
+        if let Some(view) = self.animated_view(frame) {
+            self.view = view;
+        }
+    }
+
+    /// Takes a change of the view made by hand this frame (`before` is the view
+    /// it started with): it reframes the keyframe under the playhead, or
+    /// becomes a loose change kept until the playhead moves. While playing, the
+    /// keyframes win. Switching to and from the 360° overview changes nothing.
+    fn keep_view_change(&mut self, before: View, ctx: &egui::Context) {
+        let changed = self.view != before;
+        let reframed = changed && before.projection == Projection::Perspective && self.view.projection == Projection::Perspective;
+        if reframed && self.keyframed() && !self.playing {
+            match self.current_keyframe() {
+                Some(i) => {
+                    if self.key_edit.is_some_and(|(k, _)| k != i) {
+                        self.end_key_edit();
+                    }
+                    // Opens the undo step, unless it's open already.
+                    self.edit.begin_gesture();
+                    let view = self.view;
+                    self.edit.live(|p| p.keyframes.set_view(i, view));
+                    self.key_edit = Some((i, Instant::now()));
+                }
+                None => self.loose = Some(self.current_index()),
+            }
+        }
+        // A keyframe edit is one undo step: it ends when the user pauses, presses
+        // something else, or the playhead leaves the keyframe.
+        if let Some((i, at)) = self.key_edit
+            && !changed
+            && (self.current_keyframe() != Some(i) || (at.elapsed() > Duration::from_millis(300) && !ctx.input(|i| i.pointer.any_down())))
+        {
+            self.end_key_edit();
+        }
+    }
+
+    fn end_key_edit(&mut self) {
+        if self.key_edit.take().is_some() {
+            self.edit.end_gesture();
+        }
+    }
+
+    /// Keys the view on screen at the playhead (or re-keys the keyframe there).
+    fn add_keyframe(&mut self) {
+        if self.view.projection == Projection::Equirect {
+            return;
+        }
+        self.end_key_edit();
+        let (frame, view) = (self.current_index(), self.view);
+        self.edit.change(|p| {
+            p.keyframes.set(frame, view);
+        });
+        self.loose = None;
+    }
+
+    /// Removes keyframe `index`.
+    fn remove_keyframe(&mut self, index: usize) {
+        self.end_key_edit();
+        if index < self.edit.project.keyframes.len() {
+            self.edit.change(|p| {
+                p.keyframes.remove(index);
+            });
+        }
+    }
+
+    /// Shows source frame `frame`: in the sequence when that's what's shown
+    /// and the frame is part of it, else in the clip.
+    fn go_to_frame(&mut self, frame: usize) {
+        self.set_playing(false);
+        self.refresh_layout();
+        match (self.mode, self.layout.1.output_of(frame)) {
+            (Mode::Sequence, Some(out)) => self.seek_sequence(out as f64),
+            _ => {
+                self.set_mode(Mode::Clip);
+                self.seek(frame);
+            }
+        }
+    }
+
+    /// Jumps to the keyframe before (`-1`) or after (`1`) the playhead.
+    fn step_keyframe(&mut self, direction: i32) {
+        let k = &self.edit.project.keyframes;
+        let frame = self.current_index();
+        let target = if direction < 0 { k.before(frame) } else { k.after(frame) };
+        if let Some(i) = target {
+            let frame = k[i].frame;
+            self.go_to_frame(frame);
+        }
     }
 
     /// The mix for the current mode: the whole clip's sound with the song
@@ -473,7 +643,7 @@ impl Viewer {
 
     /// Jumps the clip to source frame `index`.
     fn seek(&mut self, index: usize) {
-        let index = index.min(self.frame_count() - 1);
+        let index = index.min(self.frame_count - 1);
         self.lanes[0].seek(index);
         self.lanes[0].clip = None;
         self.clock = index as f64;
@@ -520,7 +690,7 @@ impl Viewer {
             return;
         }
         let at_end = match self.mode {
-            Mode::Clip => self.clock as usize >= self.frame_count() - 1,
+            Mode::Clip => self.clock as usize >= self.frame_count - 1,
             Mode::Sequence => self.sequence_clock as usize + 1 >= self.layout.1.total,
         };
         if playing && at_end {
@@ -529,11 +699,23 @@ impl Viewer {
                 Mode::Sequence => self.seek_sequence(0.0),
             }
         }
+        let stopped = self.playing && !playing;
         self.playing = playing;
-        for lane in &self.lanes {
+        for lane in &mut self.lanes {
             lane.player.set_playing(playing);
+            if stopped {
+                lane.sharpen();
+            }
         }
         self.restart_audio();
+    }
+
+    fn set_playback_resolution(&mut self, resolution: Resolution) {
+        self.playback = resolution;
+        prefs::set_playback_resolution(resolution);
+        for lane in &self.lanes {
+            lane.player.set_playback_resolution(resolution);
+        }
     }
 
     /// Play / pause `mode`, switching to it if needed.
@@ -560,7 +742,7 @@ impl Viewer {
 
         if self.playing {
             let end = match self.mode {
-                Mode::Clip => (self.frame_count() - 1) as f64,
+                Mode::Clip => (self.frame_count - 1) as f64,
                 Mode::Sequence => self.layout.1.total.saturating_sub(1) as f64,
             };
             // The lane on screen; without a sound card it paces the clock.
@@ -635,7 +817,7 @@ impl Viewer {
             return;
         }
         if layout.ranges.len() > 1 && self.lanes.len() < 2 {
-            match Lane::new(self.file.clone()) {
+            match Lane::new(self.file.clone(), self.playback) {
                 Ok(lane) => {
                     lane.player.set_playing(self.playing);
                     self.lanes.push(lane);
@@ -666,6 +848,15 @@ impl Viewer {
         if modifiers.command && pressed(Key::Z) {
             if modifiers.shift { self.edit.redo() } else { self.edit.undo() }
         }
+        if pressed(Key::K) && !modifiers.command {
+            if modifiers.shift {
+                if let Some(i) = self.edit.project.keyframes.index_at(self.current_index()) {
+                    self.remove_keyframe(i);
+                }
+            } else {
+                self.add_keyframe();
+            }
+        }
         let cur = self.current_index();
         if pressed(Key::I) {
             self.mark_in = Some(cur);
@@ -680,15 +871,22 @@ impl Viewer {
                 p.segments.remove(i);
             });
         }
+        if pressed(Key::P) && !modifiers.command {
+            self.save_photo();
+        }
         if pressed(Key::R) {
             self.wide = !self.wide;
         }
         if pressed(Key::Tab) {
             self.sidebar = !self.sidebar;
         }
-        for (key, step) in [(Key::ArrowRight, 1.0), (Key::ArrowLeft, -1.0)] {
+        for (key, step) in [(Key::ArrowRight, 1), (Key::ArrowLeft, -1)] {
             if pressed(key) {
-                self.step(step);
+                if modifiers.shift {
+                    self.step_keyframe(step);
+                } else {
+                    self.step(step as f64);
+                }
             }
         }
         if pressed(Key::Home) {
@@ -705,35 +903,19 @@ impl Viewer {
             let i = Smoothing::ALL.iter().position(|&s| s == self.smoothing).unwrap_or(0);
             self.smoothing = Smoothing::ALL[(i + 1) % Smoothing::ALL.len()];
         }
-        for (key, p) in [(Key::Num1, Projection::Perspective), (Key::Num2, Projection::Equirect), (Key::Num3, Projection::TinyPlanet)] {
+        for (key, preset) in [(Key::Num1, View::NORMAL), (Key::Num2, View::EQUIRECT), (Key::Num3, View::PLANET)] {
             if pressed(key) {
-                self.view = View::default_for(p);
+                self.view = preset;
             }
         }
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui) {
-        let full = ui.available_rect_before_wrap();
-        let response = ui.allocate_rect(full, Sense::drag());
-        let rect = full;
-        let delta = response.drag_delta();
-        let degrees_per_point = match self.view.projection {
-            Projection::Perspective => self.view.fov / rect.height(),
-            Projection::Equirect => 180.0 / rect.height(),
-            Projection::TinyPlanet => 0.25,
-        };
-        self.view.yaw -= delta.x * degrees_per_point;
-        self.view.pitch = (self.view.pitch + delta.y * degrees_per_point).clamp(-90.0, 90.0);
-        if response.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            let range = self.view.fov_range();
-            self.view.fov = (self.view.fov * (-scroll * 0.002).exp()).clamp(*range.start(), *range.end());
-        }
-
-        let aspect = rect.aspect_ratio();
-        self.viewport_aspect = aspect;
-        // The export frame: exports keep the vertical field of view, so
-        // they're exactly this centred crop of what's on screen.
+        let rect = ui.available_rect_before_wrap();
+        let response = ui.allocate_rect(rect, Sense::drag());
+        // The export frame, centred. The view's field of view is the frame's:
+        // when the frame is shorter than the screen (16:9 in a narrow window),
+        // the screen shows that much more around it.
         let guide = (self.view.projection != Projection::Equirect).then(|| {
             let aspect = if self.wide { 16.0 / 9.0 } else { 9.0 / 16.0 };
             let size = if rect.aspect_ratio() > aspect {
@@ -743,6 +925,28 @@ impl Viewer {
             };
             egui::Rect::from_center_size(rect.center(), size)
         });
+        let frame_height = guide.map_or(rect.height(), |g| g.height());
+        // While playing, keyframes move the view; looking around waits for a pause.
+        if !(self.playing && self.keyframed()) {
+            let delta = response.drag_delta();
+            let degrees_per_point = match self.view.projection {
+                // Turning a tiny planet is calmer than looking around a normal view.
+                Projection::Perspective => egui::lerp(self.view.fov / frame_height..=0.25, self.view.depth),
+                Projection::Equirect => 180.0 / rect.height(),
+            };
+            self.view.yaw -= delta.x * degrees_per_point;
+            self.view.pitch = (self.view.pitch + delta.y * degrees_per_point).clamp(-90.0, 90.0);
+            if response.hovered() {
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                let range = self.view.fov_range();
+                self.view.fov = (self.view.fov * (-scroll * 0.002).exp()).clamp(*range.start(), *range.end());
+            }
+        } else if response.dragged() {
+            response.clone().on_hover_text_at_pointer("The view follows your keyframes while playing. Pause to look around or change them.");
+        }
+
+        let aspect = rect.aspect_ratio();
+        let on_screen = |view: View| view.scaled_vertically(rect.height() / frame_height);
         let frame_size = guide.map_or([1.0, 1.0], |g| [g.width() / rect.width(), g.height() / rect.height()]);
         let mut lanes: [LaneDraw; 2] = Default::default();
         let (mut primary, mut mix, mut gain) = (0, None, 1.0);
@@ -757,19 +961,21 @@ impl Viewer {
                 mix = Some(t);
             }
         }
-        for (i, lane) in self.lanes.iter_mut().enumerate() {
-            let frame = lane.index().unwrap_or(0);
+        for i in 0..self.lanes.len() {
+            let frame = self.lanes[i].index().unwrap_or(0);
             // Only lanes on screen are drawn (and pay for the seam analysis).
             let shown = i == primary || (mix.is_some() && i == 1 - primary);
+            // The incoming side of a cross-fade has its own keyframed view.
+            let view = if i == primary { self.view } else { self.animated_view(frame).unwrap_or(self.view) };
             lanes[i] = LaneDraw {
                 uniforms: shown.then(|| {
-                    self.scene.uniforms(frame, &self.view, self.horizon, self.smoothing, aspect, self.srgb).with_filter(
+                    self.scene.uniforms(frame, &on_screen(view), self.horizon, self.smoothing, aspect, self.srgb).with_filter(
                         self.filter,
                         self.filter_strength,
                         frame_size,
                     )
                 }),
-                upload: lane.upload.take(),
+                upload: self.lanes[i].upload.take(),
             };
         }
         let callback = ViewCallback { lanes, primary, mix, upload_us: self.upload_us.clone() };
@@ -790,8 +996,9 @@ impl Viewer {
         }
 
         if self.show_stats {
-            self.paint_stats(ui, full);
+            self.paint_stats(ui, rect);
         }
+        self.keyframe_badge(ui, rect);
 
         if let Some(e) = self.error.clone() {
             egui::Area::new(egui::Id::unique("error banner"))
@@ -867,14 +1074,16 @@ impl Viewer {
     /// "Stats for nerds" in the viewport's bottom-right corner.
     fn paint_stats(&self, ui: &egui::Ui, area: egui::Rect) {
         let upload = self.upload_us.load(Ordering::Relaxed) as f32 / 1000.0;
-        let text = format!("video  {:5.1} fps\ndecode {:5.1} ms\nupload {:5.1} ms", self.stats.video_fps, self.stats.decode_ms, upload);
+        let size = self.lanes[0].current.as_ref().map_or(0, |f| f.lenses[0].plane_size(0).0);
+        let text =
+            format!("video  {:5.1} fps\ndecode {:5.1} ms\nupload {:5.1} ms\nlens   {size:5} px", self.stats.video_fps, self.stats.decode_ms, upload);
         let galley = ui.painter().layout_no_wrap(text, egui::FontId::monospace(11.0), Color32::from_white_alpha(200));
         let pad = egui::vec2(6.0, 4.0);
         let rect = egui::Rect::from_min_size(area.right_bottom() - galley.size() - pad * 2.0 - egui::vec2(8.0, 8.0), galley.size() + pad * 2.0);
         ui.painter().rect_filled(rect, 4.0, Color32::from_black_alpha(140));
         ui.painter().galley(rect.min + pad, galley, Color32::WHITE);
         ui.interact(rect, ui.scope_id().with("stats"), Sense::hover()).on_hover_text(
-            "Stats for nerds: frames shown per second, time to decode both lenses of a frame, and time to hand it to the GPU (≈0 with zero-copy).",
+            "Stats for nerds: frames shown per second, time to decode both lenses of a frame, time to hand it to the GPU (≈0 with zero-copy), and the size of the lens images.",
         );
     }
 }
@@ -883,8 +1092,14 @@ impl eframe::App for Viewer {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let dt = ctx.input(|i| i.unstable_dt as f64).min(0.1);
-        self.handle_keys(&ctx);
+        // A new click or key press starts a new undo step for keyframe edits.
+        if ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
+            self.end_key_edit();
+        }
         self.advance(dt);
+        self.follow_keyframes();
+        let view_before = self.view;
+        self.handle_keys(&ctx);
 
         let bar = |margin_x: i8, margin_y: i8| egui::Frame::new().fill(style::PANEL).inner_margin(egui::Margin::symmetric(margin_x, margin_y));
         egui::Panel::top("header").frame(bar(12, 4)).show(ui, |ui| self.header(ui));
@@ -893,14 +1108,21 @@ impl eframe::App for Viewer {
             self.sequence_timeline(ui);
         });
         if self.sidebar {
-            egui::Panel::right("sidebar")
+            let panel = egui::Panel::right("sidebar")
                 .frame(bar(16, 0))
                 .resizable(true)
-                .default_size(330.0)
-                .size_range(280.0..=520.0)
-                .show(ui, |ui| self.sidebar(ui));
+                .default_size(self.sidebar_width)
+                .size_range(SIDEBAR_WIDTHS)
+                .show(ui, |ui| style::column(ui, |ui| self.sidebar(ui)));
+            // Remember a new width once the user lets go of the edge.
+            let width = panel.response.rect.width();
+            if (width - self.sidebar_width).abs() >= 1.0 && !ctx.input(|i| i.pointer.any_down()) {
+                self.sidebar_width = width;
+                prefs::set_sidebar_width(width);
+            }
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(style::BG)).show(ui, |ui| self.viewport(ui));
+        self.keep_view_change(view_before, &ctx);
         self.handle_dropped_files(&ctx);
         let p = &self.edit.project;
         let mut transition = (p.transition, p.transition_s);
@@ -908,7 +1130,7 @@ impl eframe::App for Viewer {
             path: &self.file.path,
             segments: &p.segments,
             fps: self.fps,
-            frames: self.frame_count(),
+            frames: self.frame_count,
             sequence_frames: self.layout.1.total,
         };
         let kind = self.export.show(&ctx, source, self.sequence_settings(), &mut transition, self.music.status());
@@ -923,6 +1145,10 @@ impl eframe::App for Viewer {
         if self.playing || self.lanes.iter().any(Lane::busy) || self.music.loading() {
             ctx.request_repaint();
         }
+        if self.key_edit.is_some() {
+            // To close the keyframe edit's undo step once the user pauses.
+            ctx.request_repaint_after(Duration::from_millis(350));
+        }
         self.run_ui_test(&ctx);
     }
 }
@@ -931,7 +1157,7 @@ impl eframe::App for Viewer {
 /// can't be reframed vertically) becomes a normal view in the same direction.
 fn sequence_view(view: View) -> View {
     match view.projection {
-        Projection::Equirect => View { yaw: view.yaw, pitch: view.pitch, roll: view.roll, ..View::default_for(Projection::Perspective) },
+        Projection::Equirect => View { yaw: view.yaw, pitch: view.pitch, roll: view.roll, ..View::NORMAL },
         _ => view,
     }
 }

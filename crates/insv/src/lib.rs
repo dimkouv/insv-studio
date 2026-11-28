@@ -43,8 +43,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// renaming it into place. Created with `create_new`, so an existing file or
 /// symlink of that name (e.g. planted in a shared directory) is never
 /// followed or truncated.
-pub fn create_partial(path: &std::path::Path) -> std::io::Result<(PathBuf, File)> {
-    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+pub fn create_partial(path: &Path) -> std::io::Result<(PathBuf, File)> {
+    let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().map_or_else(|| "output".into(), |n| n.to_string_lossy().into_owned());
     let pid = std::process::id();
     for n in 0u32.. {

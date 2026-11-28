@@ -1,12 +1,14 @@
 //! Background exports (lossless .insv cuts and rendered sequences), one at a time.
 
 use std::{
-    path::PathBuf,
+    ops::Range,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     thread::JoinHandle,
+    time::Instant,
 };
 
 use insv::Insv;
@@ -24,6 +26,8 @@ pub enum Kind {
     Video(VideoSettings),
     /// All segments rendered back to back into one video.
     MergedVideo(VideoSettings),
+    /// One source frame as a photo.
+    Photo { frame: usize, settings: VideoSettings },
 }
 
 pub struct Job {
@@ -34,44 +38,42 @@ pub struct Job {
     pub segments: usize,
     pub log: Arc<Mutex<Vec<String>>>,
     pub out_dir: PathBuf,
-    pub started: std::time::Instant,
+    pub started: Instant,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Job {
-    /// `soundtrack` is the whole sequence's; per-segment sequences take their stretch of it.
-    /// Exports into `out_dir`.
-    pub fn spawn(file: Arc<Insv>, segments: Vec<Segment>, kind: Kind, soundtrack: Soundtrack, out_dir: PathBuf) -> Self {
+    /// Exports into `out_dir`, rendering with the editor's `scene`.
+    /// `soundtrack` is the whole sequence's; per-segment videos take their stretch of it.
+    pub fn spawn(file: Arc<Insv>, scene: Arc<Scene>, segments: Vec<Segment>, kind: Kind, soundtrack: Soundtrack, out_dir: PathBuf) -> Self {
         let label = match kind {
-            Kind::Whole(_) => "Rendering the video",
+            Kind::Whole(_) | Kind::MergedVideo(_) => "Rendering the video",
             Kind::Insv => "Saving .insv",
             Kind::Video(_) => "Rendering videos",
-            Kind::MergedVideo(_) => "Rendering the video",
+            Kind::Photo { .. } => "Saving the photo",
         };
-        let progress = Arc::new(Progress::default());
-        let segment = Arc::new(AtomicUsize::new(0));
-        let log = Arc::new(Mutex::new(Vec::new()));
-        // A merged export is a single job item.
-        let count = if matches!(kind, Kind::MergedVideo(_) | Kind::Whole(_)) { 1 } else { segments.len() };
-        let thread = {
-            let (progress, segment, log, out_dir) = (progress.clone(), segment.clone(), log.clone(), out_dir.clone());
-            std::thread::Builder::new()
-                .name("insv-export".into())
-                .spawn(move || {
-                    let say = |s: String| log.lock().unwrap().push(s);
-                    let result = match kind {
-                        Kind::Whole(settings) => render_whole(&file, &settings, &out_dir, &progress, &segment, &say),
-                        Kind::Insv => trim_all(&file, &segments, &out_dir, &progress, &segment, &say),
-                        Kind::Video(settings) => render_all(&file, &segments, &settings, &soundtrack, &out_dir, &progress, &segment, &say),
-                        Kind::MergedVideo(settings) => render_merged(&file, &segments, &settings, &soundtrack, &out_dir, &progress, &segment, &say),
-                    };
-                    if let Err(e) = result {
-                        say(format!("✗ {e:#}"));
-                    }
-                })
-                .expect("spawning export thread")
+        let count = match kind {
+            Kind::Insv | Kind::Video(_) => segments.len(),
+            Kind::Whole(_) | Kind::MergedVideo(_) | Kind::Photo { .. } => 1,
         };
-        Self { label, progress, segment, segments: count, log, out_dir, started: std::time::Instant::now(), thread: Some(thread) }
+        let worker = Worker { file, scene, out_dir: out_dir.clone(), progress: Arc::default(), segment: Arc::default(), log: Arc::default() };
+        let (progress, segment, log) = (worker.progress.clone(), worker.segment.clone(), worker.log.clone());
+        let thread = std::thread::Builder::new()
+            .name("insv-export".into())
+            .spawn(move || {
+                let result = match kind {
+                    Kind::Whole(settings) => worker.render_whole(&settings),
+                    Kind::Insv => worker.trim(&segments),
+                    Kind::Video(settings) => worker.render_each(&segments, &settings, &soundtrack),
+                    Kind::MergedVideo(settings) => worker.render_merged(&segments, &settings, &soundtrack),
+                    Kind::Photo { frame, settings } => worker.photo(frame, &settings),
+                };
+                if let Err(e) = result {
+                    worker.say(format!("✗ {e:#}"));
+                }
+            })
+            .expect("spawning export thread");
+        Self { label, progress, segment, segments: count, log, out_dir, started: Instant::now(), thread: Some(thread) }
     }
 
     pub fn is_finished(&self) -> bool {
@@ -89,99 +91,98 @@ impl Job {
     }
 }
 
-fn trim_all(
-    file: &Insv,
-    segments: &[Segment],
-    out_dir: &std::path::Path,
-    progress: &Progress,
-    current: &AtomicUsize,
-    say: &dyn Fn(String),
-) -> anyhow::Result<()> {
-    for (i, s) in segments.iter().enumerate() {
-        if progress.cancel.load(Ordering::Relaxed) {
-            say("cancelled".into());
-            break;
-        }
-        current.store(i, Ordering::Relaxed);
-        let t = std::time::Instant::now();
-        let o = insv::trim::trim(file, s.start, s.end, out_dir)?;
-        say(format!("✓ {} ({:.0} MB, {:.0?})", o.path.file_name().unwrap_or_default().to_string_lossy(), o.bytes as f64 / 1e6, t.elapsed()));
+/// The export thread's side of a [`Job`].
+struct Worker {
+    file: Arc<Insv>,
+    scene: Arc<Scene>,
+    out_dir: PathBuf,
+    progress: Arc<Progress>,
+    segment: Arc<AtomicUsize>,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Worker {
+    fn say(&self, line: String) {
+        self.log.lock().unwrap().push(line);
     }
-    current.store(segments.len(), Ordering::Relaxed);
-    Ok(())
-}
 
-#[allow(clippy::too_many_arguments)]
-fn render_all(
-    file: &Arc<Insv>,
-    segments: &[Segment],
-    settings: &VideoSettings,
-    soundtrack: &Soundtrack,
-    out_dir: &std::path::Path,
-    progress: &Progress,
-    current: &AtomicUsize,
-    say: &dyn Fn(String),
-) -> anyhow::Result<()> {
-    let scene = Scene::calibrated(file)?;
-    let ranges: Vec<_> = segments.iter().map(|s| s.start..s.end).collect();
-    // Where each segment sits in the merged sequence decides its stretch of the song.
-    let layout = Layout::for_settings(&ranges, settings, scene.fps);
-    for (i, s) in segments.iter().enumerate() {
-        if progress.cancel.load(Ordering::Relaxed) {
-            say("cancelled".into());
-            break;
+    /// Whether the job was cancelled before item `i`; marks `i` as the one in progress if not.
+    fn start(&self, i: usize) -> bool {
+        if self.progress.cancel.load(Ordering::Relaxed) {
+            self.say("cancelled".into());
+            return false;
         }
-        current.store(i, Ordering::Relaxed);
-        let path = insv_export::sequence_path(file, s.start, scene.fps, out_dir);
-        let excerpt = soundtrack.for_excerpt(&layout, i, scene.fps);
-        let stats = insv_export::export_video(file, &scene, std::slice::from_ref(&(s.start..s.end)), settings, &excerpt, &path, progress)?;
-        say(done_line(&stats));
-        progress.done.store(0, Ordering::Relaxed);
+        self.segment.store(i, Ordering::Relaxed);
+        true
     }
-    current.store(segments.len(), Ordering::Relaxed);
-    Ok(())
+
+    fn finish(&self, items: usize) {
+        self.segment.store(items, Ordering::Relaxed);
+    }
+
+    fn trim(&self, segments: &[Segment]) -> anyhow::Result<()> {
+        for (i, s) in segments.iter().enumerate() {
+            if !self.start(i) {
+                break;
+            }
+            let t = Instant::now();
+            let o = insv::trim::trim(&self.file, s.start, s.end, &self.out_dir)?;
+            self.say(format!("✓ {} ({:.0} MB, {:.0?})", o.path.file_name().unwrap_or_default().to_string_lossy(), o.bytes as f64 / 1e6, t.elapsed()));
+        }
+        self.finish(segments.len());
+        Ok(())
+    }
+
+    fn render_each(&self, segments: &[Segment], settings: &VideoSettings, soundtrack: &Soundtrack) -> anyhow::Result<()> {
+        let fps = self.scene.fps;
+        let ranges = ranges(segments);
+        // Where each segment sits in the merged sequence decides its stretch of the song.
+        let layout = Layout::for_settings(&ranges, settings, fps);
+        for (i, range) in ranges.iter().enumerate() {
+            if !self.start(i) {
+                break;
+            }
+            let path = insv_export::sequence_path(&self.file, range.start, fps, &self.out_dir);
+            self.render(std::slice::from_ref(range), settings, &soundtrack.for_excerpt(&layout, i, fps), &path)?;
+        }
+        self.finish(segments.len());
+        Ok(())
+    }
+
+    fn render_merged(&self, segments: &[Segment], settings: &VideoSettings, soundtrack: &Soundtrack) -> anyhow::Result<()> {
+        let path = insv_export::merged_sequence_path(&self.file, segments.len(), &self.out_dir);
+        self.render(&ranges(segments), settings, soundtrack, &path)?;
+        self.finish(1);
+        Ok(())
+    }
+
+    fn render_whole(&self, settings: &VideoSettings) -> anyhow::Result<()> {
+        let frames = self.file.video_tracks().next().map_or(0, |t| t.samples.len());
+        let stem = self.file.path.file_stem().unwrap_or_default().to_string_lossy();
+        let path = self.out_dir.join(format!("{stem}_full_{}x{}.mp4", settings.width, settings.height));
+        self.render(std::slice::from_ref(&(0..frames)), settings, &Soundtrack::original(), &path)?;
+        self.finish(1);
+        Ok(())
+    }
+
+    fn photo(&self, frame: usize, settings: &VideoSettings) -> anyhow::Result<()> {
+        let path = insv_export::photo_path(&self.file, frame, self.scene.fps, &self.out_dir);
+        let bytes = insv_export::export_photo(&self.file, &self.scene, frame, settings, &path)?;
+        self.say(format!("✓ {} ({:.1} MB)", path.file_name().unwrap_or_default().to_string_lossy(), bytes as f64 / 1e6));
+        self.finish(1);
+        Ok(())
+    }
+
+    /// Renders `ranges` joined into one video at `path`.
+    fn render(&self, ranges: &[Range<usize>], settings: &VideoSettings, soundtrack: &Soundtrack, path: &Path) -> anyhow::Result<()> {
+        let stats = insv_export::export_video(&self.file, &self.scene, ranges, settings, soundtrack, path, &self.progress)?;
+        let name = stats.path.file_name().unwrap_or_default().to_string_lossy();
+        self.say(format!("✓ {name} ({:.0} MB, {:.0} fps)", stats.bytes as f64 / 1e6, stats.fps()));
+        self.progress.done.store(0, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_merged(
-    file: &Arc<Insv>,
-    segments: &[Segment],
-    settings: &VideoSettings,
-    soundtrack: &Soundtrack,
-    out_dir: &std::path::Path,
-    progress: &Progress,
-    current: &AtomicUsize,
-    say: &dyn Fn(String),
-) -> anyhow::Result<()> {
-    let scene = Scene::calibrated(file)?;
-    let ranges: Vec<_> = segments.iter().map(|s| s.start..s.end).collect();
-    let path = insv_export::merged_sequence_path(file, ranges.len(), out_dir);
-    let stats = insv_export::export_video(file, &scene, &ranges, settings, soundtrack, &path, progress)?;
-    say(done_line(&stats));
-    current.store(1, Ordering::Relaxed);
-    progress.done.store(0, Ordering::Relaxed);
-    Ok(())
-}
-
-fn render_whole(
-    file: &Arc<Insv>,
-    settings: &VideoSettings,
-    out_dir: &std::path::Path,
-    progress: &Progress,
-    current: &AtomicUsize,
-    say: &dyn Fn(String),
-) -> anyhow::Result<()> {
-    let scene = Scene::calibrated(file)?;
-    let frames = file.video_tracks().next().map_or(0, |t| t.samples.len());
-    let stem = file.path.file_stem().unwrap_or_default().to_string_lossy();
-    let path = out_dir.join(format!("{stem}_full_{}x{}.mp4", settings.width, settings.height));
-    let stats = insv_export::export_video(file, &scene, std::slice::from_ref(&(0..frames)), settings, &Soundtrack::original(), &path, progress)?;
-    say(done_line(&stats));
-    current.store(1, Ordering::Relaxed);
-    progress.done.store(0, Ordering::Relaxed);
-    Ok(())
-}
-
-fn done_line(stats: &insv_export::ExportStats) -> String {
-    format!("✓ {} ({:.0} MB, {:.0} fps)", stats.path.file_name().unwrap_or_default().to_string_lossy(), stats.bytes as f64 / 1e6, stats.fps())
+fn ranges(segments: &[Segment]) -> Vec<Range<usize>> {
+    segments.iter().map(|s| s.start..s.end).collect()
 }

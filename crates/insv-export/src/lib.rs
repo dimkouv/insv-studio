@@ -2,6 +2,8 @@
 //! 9:16 perspective view for Sequences), hardware-encode it and mux it with the
 //! mixed soundtrack (camera audio and/or a song).
 
+pub mod keyframes;
+mod photo;
 pub mod project;
 
 use std::{
@@ -32,12 +34,17 @@ use insv_decode::{
     Player,
     encode::{Codec, Encoder, EncoderConfig},
 };
-use insv_render::{Filter, Offscreen, Post, Scene, View, wgpu};
+use insv_render::{Filter, Offscreen, Post, Scene, Uniforms, View, wgpu};
+pub use keyframes::{Ease, Keyframe, Keyframes};
+pub use photo::{export_photo, photo_path};
 pub use project::Project;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct VideoSettings {
+    /// The framing, unless there are keyframes.
     pub view: View,
+    /// Keyframed framing: when there are any, they set the view of every frame.
+    pub keyframes: Keyframes,
     pub horizon: Horizon,
     pub smoothing: Smoothing,
     pub width: u32,
@@ -60,6 +67,29 @@ pub struct VideoSettings {
     pub frame_step: usize,
 }
 
+impl VideoSettings {
+    /// The view of source frame `frame`: from the keyframes if there are
+    /// any, else the fixed view.
+    pub fn view_at(&self, frame: usize) -> View {
+        self.keyframes.view_at(frame as f64).unwrap_or(self.view)
+    }
+
+    /// What the view shader renders source frame `frame` with, into a
+    /// picture of `aspect` (width / height).
+    fn uniforms(&self, scene: &Scene, frame: usize, aspect: f32) -> Uniforms {
+        scene.uniforms(frame, &self.view_at(frame), self.horizon, self.smoothing, aspect, false).with_supersampling(self.supersample).with_filter(
+            self.filter,
+            self.filter_strength,
+            [1.0, 1.0],
+        )
+    }
+
+    /// The post-processing, before any cross-fade or fade.
+    fn post(&self) -> Post {
+        if self.enhance { Post::enhanced() } else { Post::default() }
+    }
+}
+
 /// The smallest whole-number step that brings `fps` to 60 fps or less
 /// (100 → 50, 120 → 60), which is what video platforms play. Frames are
 /// dropped evenly, so the result plays at normal speed.
@@ -72,6 +102,7 @@ impl VideoSettings {
     pub fn vertical(view: View, horizon: Horizon, smoothing: Smoothing) -> Self {
         Self {
             view,
+            keyframes: Keyframes::default(),
             horizon,
             smoothing,
             width: 1080,
@@ -153,21 +184,22 @@ impl ExportStats {
 /// Default output path: `<camera name>_<m>m<ss>s_sequence.mp4` in `out_dir`.
 pub fn sequence_path(file: &Insv, start_frame: usize, fps: f64, out_dir: &Path) -> PathBuf {
     let s = (start_frame as f64 / fps) as u64;
-    unique_path(out_dir, &format!("{}_{}m{:02}s", camera_stem(file), s / 60, s % 60))
+    unique_path(out_dir, &format!("{}_{}m{:02}s", camera_stem(file), s / 60, s % 60), "mp4")
 }
 
 /// Default output path for several segments joined into one video:
 /// `<camera name>_<n>cuts_sequence.mp4` in `out_dir`.
 pub fn merged_sequence_path(file: &Insv, segments: usize, out_dir: &Path) -> PathBuf {
-    unique_path(out_dir, &format!("{}_{segments}cuts", camera_stem(file)))
+    unique_path(out_dir, &format!("{}_{segments}cuts", camera_stem(file)), "mp4")
 }
 
 fn camera_stem(file: &Insv) -> &str {
     file.meta.original_path.as_deref().and_then(|p| Path::new(p).file_stem()?.to_str()).or_else(|| file.path.file_stem()?.to_str()).unwrap_or("clip")
 }
 
-fn unique_path(dir: &Path, base: &str) -> PathBuf {
-    (0..).map(|n| dir.join(if n == 0 { format!("{base}.mp4") } else { format!("{base}_{n}.mp4") })).find(|p| !p.exists()).unwrap()
+/// `dir/base.extension`, or `dir/base_<n>.extension` if that exists already.
+fn unique_path(dir: &Path, base: &str, extension: &str) -> PathBuf {
+    (0..).map(|n| dir.join(if n == 0 { format!("{base}.{extension}") } else { format!("{base}_{n}.{extension}") })).find(|p| !p.exists()).unwrap()
 }
 
 /// One output frame: a source frame of clip `clip`, optionally cross-faded
@@ -492,14 +524,9 @@ pub fn export_video(
     }
     let decoders = players.len();
 
-    let base_post = if settings.enhance { Post::enhanced() } else { Post::default() };
+    let base_post = settings.post();
     let aspect = w as f32 / h as f32;
-    let uniforms = |frame: usize| {
-        scene
-            .uniforms(frame, &settings.view, settings.horizon, settings.smoothing, aspect, false)
-            .with_supersampling(settings.supersample)
-            .with_filter(settings.filter, settings.filter_strength, [1.0, 1.0])
-    };
+    let uniforms = |frame: usize| settings.uniforms(scene, frame, aspect);
     let duration = |i: usize| {
         let s = &video_track.samples;
         s.get(i + 1).map_or(video_track.duration.saturating_sub(s[i].dts), |n| n.dts - s[i].dts) as u32

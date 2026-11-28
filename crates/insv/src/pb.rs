@@ -19,14 +19,6 @@ impl<'a> Value<'a> {
         }
     }
 
-    pub fn as_f64(&self) -> Option<f64> {
-        match *self {
-            Value::Fixed64(v) => Some(f64::from_bits(v)),
-            Value::Fixed32(v) => Some(f32::from_bits(v) as f64),
-            _ => None,
-        }
-    }
-
     pub fn as_bytes(&self) -> Option<&'a [u8]> {
         match *self {
             Value::Bytes(b) => Some(b),

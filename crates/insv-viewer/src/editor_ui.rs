@@ -5,17 +5,56 @@ use std::{sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke};
 use insv::motion::{Horizon, Smoothing};
+use insv_decode::Resolution;
 use insv_render::{Filter, Projection, View};
 
 use crate::{
     Mode, Viewer,
     app::Request,
     icons::{self, Icon},
+    keyframe_ui::{Lane, Placement, TrackScale},
     keys, style,
 };
 
 /// Height of the clip timeline track.
 const TRACK_HEIGHT: f32 = 34.0;
+
+const HORIZONS: [(Horizon, &str, &str); 3] = [
+    (
+        Horizon::Off,
+        "Off",
+        "Raw footage: the view tilts, rolls and turns with the camera.\n\nThe most immersive and intense look: banking turns, flips and \
+         tumbles are all on screen, but it can be hard to watch for long. (H cycles modes)",
+    ),
+    (
+        Horizon::Level,
+        "Level",
+        "Keeps the horizon straight using the camera's motion sensors, while the view still follows where you're heading (smoothed).\n\n\
+         Best for most footage: riding, driving, skiing, walking. The world stays upright while the view turns with you. (H)",
+    ),
+    (
+        Horizon::Lock,
+        "Lock",
+        "Keeps the horizon straight and the view pointed in one fixed direction, no matter how the camera turns.\n\nPoint it at a landmark \
+         and it stays in frame through turns and spins, while you rotate around inside the picture. Great for showing off rotations and tricks. (H)",
+    ),
+];
+
+const SMOOTHINGS: [(Smoothing, &str, &str); 5] = [
+    (Smoothing::Off, "Off", "No smoothing: the view reacts instantly to every camera movement, including shake."),
+    (
+        Smoothing::Low,
+        "Low",
+        "Removes fine jitter and vibration while staying very responsive. Good for fast action where you want to feel every move. The default.",
+    ),
+    (Smoothing::Medium, "Medium", "Removes the shake from running, bumps and vibration while still following turns closely."),
+    (Smoothing::High, "High", "Very smooth, gliding view. Turns are followed gently, with a little delay."),
+    (
+        Smoothing::Max,
+        "Max",
+        "Ultra smooth, cinematic camera. Quick turns are followed slowly, so the subject can drift in the frame during sharp moves.",
+    ),
+];
 
 impl Viewer {
     /// The top bar: the file on the left; Undo / Redo, help, the sidebar
@@ -32,6 +71,19 @@ impl Viewer {
                 if export.clicked() {
                     self.export.open = true;
                 }
+                let unavailable = self.photo_unavailable();
+                let (w, h) = self.photo_size();
+                let ratio = if self.wide { "16:9" } else { "9:16" };
+                let photo = ui
+                    .add_enabled_ui(unavailable.is_none(), |ui| icons::labeled_button(ui, Icon::Camera, "Photo", false))
+                    .inner
+                    .on_hover_text(format!(
+                        "Save this frame as a {w}×{h} photo of the bright {ratio} area, with the colour look, in the exports folder. (P)"
+                    ))
+                    .on_disabled_hover_text(unavailable.unwrap_or_default());
+                if photo.clicked() {
+                    self.save_photo();
+                }
                 ui.add_space(4.0);
                 if icons::button(ui, Icon::Sidebar, 18.0).on_hover_text("Show or hide the sidebar (Tab)").clicked() {
                     self.sidebar = !self.sidebar;
@@ -46,7 +98,9 @@ impl Viewer {
                     }
                 });
                 ui.add_enabled_ui(self.edit.can_undo(), |ui| {
-                    if icons::button(ui, Icon::Undo, 18.0).on_hover_text(keys("Undo the last change to segments, music or volumes (⌘Z)")).clicked()
+                    if icons::button(ui, Icon::Undo, 18.0)
+                        .on_hover_text(keys("Undo the last change to segments, keyframes, music or volumes (⌘Z)"))
+                        .clicked()
                     {
                         self.edit.undo();
                     }
@@ -62,7 +116,7 @@ impl Viewer {
                     ui.add(egui::Label::new(style::strong(&name).size(14.0)).truncate()).on_hover_text(self.file.path.display().to_string());
                     let info = format!(
                         "{} · {:.0} fps · {}×{} per lens",
-                        style::timecode(self.frame_count() as f64 / self.fps),
+                        style::timecode(self.frame_count as f64 / self.fps),
                         self.fps,
                         self.scene.lens_size,
                         self.scene.lens_size
@@ -98,7 +152,7 @@ impl Viewer {
             }
             ui.add_space(10.0);
             let (now, total) = match self.mode {
-                Mode::Clip => (self.clock.floor() / self.fps, (self.frame_count() - 1) as f64 / self.fps),
+                Mode::Clip => (self.clock.floor() / self.fps, (self.frame_count - 1) as f64 / self.fps),
                 Mode::Sequence => (self.sequence_clock.floor() / self.fps, self.layout.1.total as f64 / self.fps),
             };
             ui.label(egui::RichText::new(style::timecode(now)).monospace().size(14.0).color(style::TEXT));
@@ -120,6 +174,8 @@ impl Viewer {
                     self.set_playing(true);
                 }
             }
+            ui.add_space(14.0);
+            self.keyframe_controls(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new(format!("frame {}", self.current_index())).monospace().color(style::TEXT_FAINT))
                     .on_hover_text("Frame number in the recording.");
@@ -132,15 +188,19 @@ impl Viewer {
     }
 
     /// The whole recording as a track: segments, lossless lead-ins, the in
-    /// mark and the playhead. Click or drag to scrub.
+    /// mark, keyframes and the playhead. Click or drag to scrub.
     fn clip_track(&mut self, ui: &mut egui::Ui) {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), TRACK_HEIGHT), Sense::click_and_drag());
-        let last = (self.frame_count() - 1).max(1);
+        let last = (self.frame_count - 1).max(1);
         let pad = 8.0;
-        let x_of = |frame: f64| egui::lerp(rect.left() + pad..=rect.right() - pad, (frame / last as f64) as f32);
-        let frame_at = |x: f32| (((x - rect.left() - pad) / (rect.width() - 2.0 * pad)).clamp(0.0, 1.0) * last as f32).round() as usize;
+        let scale = TrackScale { left: rect.left() + pad, width: rect.width() - 2.0 * pad, last };
+        let x_of = |frame: f64| scale.x(frame);
+        let frame_at = |x: f32| scale.frame(x);
 
-        if let Some(pos) = response.interact_pointer_pos() {
+        let (x, frame) = (|f: usize| Some(scale.x(f as f64)), |x: f32| scale.frame(x));
+        let keys = Placement { lane: Lane::Clip, rect: rect.expand(2.0), x: &x, frame: &frame };
+        let on_keyframe = self.keyframe_input(ui, &response, &keys);
+        if let Some(pos) = response.interact_pointer_pos().filter(|_| !on_keyframe) {
             let target = frame_at(pos.x);
             if response.drag_started() || (response.clicked() && !self.scrubbing) {
                 self.scrubbing = response.dragged();
@@ -155,7 +215,7 @@ impl Viewer {
                 self.clock = target as f64;
             }
         }
-        if response.drag_stopped() {
+        if response.drag_stopped() && !on_keyframe {
             self.scrubbing = false;
             self.seek(self.clock as usize);
         }
@@ -176,11 +236,11 @@ impl Viewer {
         if let Some(i) = self.mark_in {
             painter.vline(x_of(i as f64), rect.y_range(), Stroke::new(2.0, style::WARN));
         }
-        if let Some(pos) = response.hover_pos() {
+        if let Some(pos) = response.hover_pos().filter(|_| !on_keyframe) {
             let f = frame_at(pos.x);
             painter.vline(x_of(f as f64), bar.y_range(), Stroke::new(1.0, Color32::from_white_alpha(90)));
             response.clone().on_hover_text_at_pointer(format!(
-                "{}  ·  frame {f}\nClick or drag to move the playhead. Teal bars are your segments; their faint lead-in is what a lossless .insv cut also has to include (it starts on a keyframe).",
+                "{}  ·  frame {f}\nClick or drag to move the playhead. Teal bars are your segments; their faint lead-in is what a lossless .insv cut also has to include (it starts on a video keyframe). Gold diamonds are view keyframes.",
                 style::timecode(f as f64 / self.fps)
             ));
         }
@@ -191,6 +251,7 @@ impl Viewer {
         let x = x_of(at);
         painter.vline(x, rect.top() + 4.0..=rect.bottom() - 4.0, Stroke::new(2.0, Color32::WHITE));
         painter.circle_filled(egui::pos2(x, rect.top() + 5.0), 4.5, Color32::WHITE);
+        self.paint_keyframes(painter, &response, &keys, bar.center().y, 6.0);
     }
 
     pub(crate) fn go_to_start(&mut self) {
@@ -219,6 +280,7 @@ impl Viewer {
             }
             style::section(ui, "Audio", |ui| self.audio_controls(ui));
             style::section(ui, "View", |ui| self.view_controls(ui));
+            style::section(ui, "Keyframes", |ui| self.keyframes_section(ui));
             style::section(ui, "Motion", |ui| self.motion_controls(ui));
             style::section(ui, "Picture", |ui| self.picture_controls(ui));
         });
@@ -360,21 +422,21 @@ impl Viewer {
     }
 
     fn view_controls(&mut self, ui: &mut egui::Ui) {
-        let mut projection = self.view.projection;
+        let mut preset = self.view.preset();
         if style::segmented(
             ui,
-            &mut projection,
+            &mut preset,
             &[
-                (Projection::Perspective, "Normal", "A regular flat camera view. Drag to look around, scroll to zoom. (1)"),
-                (Projection::Equirect, "360°", "The whole sphere unwrapped into one flat 2:1 image, the way 360° players store it. (2)"),
+                (View::NORMAL, "Normal", "A regular flat camera view. Drag to look around, scroll to zoom. (1)"),
+                (View::EQUIRECT, "360°", "The whole sphere unwrapped into one flat 2:1 image, the way 360° players store it. (2)"),
                 (
-                    Projection::TinyPlanet,
+                    View::PLANET,
                     "Planet",
                     "Tiny planet: looks straight down and wraps the ground into a little globe. Zoom out for a rounder planet. (3)",
                 ),
             ],
         ) {
-            self.view = View::default_for(projection);
+            self.view = preset;
         }
         if self.view.projection != Projection::Equirect {
             let range = self.view.fov_range();
@@ -382,14 +444,33 @@ impl Viewer {
                 ui,
                 "Zoom",
                 "Field of view: how wide the view is. Lower zooms in, higher shows more of the scene. The mouse wheel also zooms.",
-                egui::Slider::new(&mut self.view.fov, range).suffix("°").fixed_decimals(0),
+                &mut self.view.fov,
+                range,
+                "°",
+                0,
             );
+            let mut depth = self.view.depth * 100.0;
+            style::slider_row(
+                ui,
+                "Depth",
+                "How far back the virtual camera sits inside the sphere. 0% is a normal lens with straight lines; 100% is the tiny-planet projection. In between the picture bends like a wider and wider fisheye. Keyframes can move between them.",
+                &mut depth,
+                0.0..=100.0,
+                "%",
+                0,
+            );
+            if depth != self.view.depth * 100.0 {
+                self.view = self.view.with_depth(depth / 100.0);
+            }
         }
         style::slider_row(
             ui,
             "Tilt",
             "Rotates the picture around the viewing direction, e.g. to tilt it on purpose or straighten a slanted horizon by hand.",
-            egui::Slider::new(&mut self.view.roll, -180.0..=180.0).suffix("°").fixed_decimals(0),
+            &mut self.view.roll,
+            -180.0..=180.0,
+            "°",
+            0,
         );
         style::row(ui, "Frame", "The shape of exported videos; the bright area in the view is what they show. (R)", |ui| {
             style::segmented(
@@ -401,9 +482,26 @@ impl Viewer {
                 ],
             );
         });
+        // VideoToolbox's frames reach the GPU without copies, so there's nothing to save there.
+        if cfg!(not(target_os = "macos")) {
+            let mut playback = self.playback;
+            style::row(ui, "Playback", "The resolution of the picture while it plays. Paused, and in exports, it's always full.", |ui| {
+                style::segmented(
+                    ui,
+                    &mut playback,
+                    &[
+                        (Resolution::Half, "Half", "Plays at half resolution, with a fraction of the CPU. Pause for the full picture."),
+                        (Resolution::Full, "Full", "Plays at full resolution: sharper, but takes several times the CPU."),
+                    ],
+                );
+            });
+            if playback != self.playback {
+                self.set_playback_resolution(playback);
+            }
+        }
         ui.horizontal(|ui| {
-            if ui.button("Reset view").on_hover_text("Back to the default direction, zoom and tilt.").clicked() {
-                self.view = View::default_for(self.view.projection);
+            if ui.button("Reset view").on_hover_text("Back to the default direction, zoom, depth and tilt.").clicked() {
+                self.view = self.view.preset();
             }
             ui.checkbox(&mut self.show_stats, "Performance").on_hover_text("Show playback statistics in the corner of the view.");
         });
@@ -411,22 +509,15 @@ impl Viewer {
 
     fn motion_controls(&mut self, ui: &mut egui::Ui) {
         ui.add_enabled_ui(self.scene.stabilizer.is_some(), |ui| {
-            style::combo_row(ui, "horizon", "Horizon", "How the view handles the camera tilting and turning. (H cycles)", &mut self.horizon, &[
-                (Horizon::Off, "Off", "Raw footage: the view tilts, rolls and turns with the camera.\n\nThe most immersive and intense look: banking turns, flips and tumbles are all on screen, but it can be hard to watch for long. (H cycles modes)"),
-                (Horizon::Level, "Level", "Keeps the horizon straight using the camera's motion sensors, while the view still follows where you're heading (smoothed).\n\nBest for most footage: riding, driving, skiing, walking. The world stays upright while the view turns with you. (H)"),
-                (Horizon::Lock, "Lock", "Keeps the horizon straight and the view pointed in one fixed direction, no matter how the camera turns.\n\nPoint it at a landmark and it stays in frame through turns and spins, while you rotate around inside the picture. Great for showing off rotations and tricks. (H)"),
-            ]);
+            let about = "How the view handles the camera tilting and turning. (H cycles)";
+            style::combo_row(ui, "horizon", "Horizon", about, &mut self.horizon, &HORIZONS);
         })
         .response
         .on_disabled_hover_text("This file has no motion-sensor data, so the horizon can't be levelled.");
         ui.add_enabled_ui(self.smoothing_applies(), |ui| {
-            style::combo_row(ui, "smoothing", "Stabilization", "Smooths out camera shake (from running, rough ground, wind or vibration) using the motion sensors. Higher settings are calmer but follow deliberate turns more slowly. (S cycles)", &mut self.smoothing, &[
-                (Smoothing::Off, "Off", "No smoothing: the view reacts instantly to every camera movement, including shake."),
-                (Smoothing::Low, "Low", "Removes fine jitter and vibration while staying very responsive. Good for fast action where you want to feel every move. The default."),
-                (Smoothing::Medium, "Medium", "Removes the shake from running, bumps and vibration while still following turns closely."),
-                (Smoothing::High, "High", "Very smooth, gliding view. Turns are followed gently, with a little delay."),
-                (Smoothing::Max, "Max", "Ultra smooth, cinematic camera. Quick turns are followed slowly, so the subject can drift in the frame during sharp moves."),
-            ]);
+            let about = "Smooths out camera shake (from running, rough ground, wind or vibration) using the motion sensors. \
+                         Higher settings are calmer but follow deliberate turns more slowly. (S cycles)";
+            style::combo_row(ui, "smoothing", "Stabilization", about, &mut self.smoothing, &SMOOTHINGS);
         })
         .response
         .on_disabled_hover_text(if self.scene.stabilizer.is_none() {
@@ -448,12 +539,7 @@ impl Viewer {
         );
         if self.filter != Filter::None {
             let mut percent = self.filter_strength * 100.0;
-            style::slider_row(
-                ui,
-                "Strength",
-                "Blend between the original colours (0%) and the full look (100%).",
-                egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%").fixed_decimals(0),
-            );
+            style::slider_row(ui, "Strength", "Blend between the original colours (0%) and the full look (100%).", &mut percent, 0.0..=100.0, "%", 0);
             self.filter_strength = percent / 100.0;
         }
     }
