@@ -187,10 +187,15 @@ impl Viewer {
         }
         if kind != insv_export::Transition::Cut {
             let mut seconds = self.edit.project.transition_s;
-            let r = style::row(ui, "Duration", "Length of each transition. Short segments limit it to half their length.", |ui| {
-                ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(60.0);
-                ui.add(egui::Slider::new(&mut seconds, 0.2..=2.0).suffix(" s").fixed_decimals(1))
-            });
+            let r = style::slider_row(
+                ui,
+                "Duration",
+                "Length of each transition. Short segments limit it to half their length.",
+                &mut seconds,
+                0.2..=2.0,
+                " s",
+                1,
+            );
             self.gesture(&r, |p| p.transition_s = seconds);
         }
         ui.label(egui::RichText::new(format!("Sequence length {}", style::timecode(self.layout.1.total as f64 / self.fps))).color(style::TEXT_WEAK));
@@ -271,14 +276,14 @@ impl Viewer {
         });
 
         let mut volume = music.volume * 100.0;
-        let r = style::row(
+        let r = style::slider_row(
             ui,
             "Music",
             "Song level. 100% is the loudness streaming and social platforms play at (−14 LUFS); the song is normalized automatically.",
-            |ui| {
-                ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(60.0);
-                ui.add(egui::Slider::new(&mut volume, 0.0..=150.0).suffix("%").fixed_decimals(0))
-            },
+            &mut volume,
+            0.0..=150.0,
+            "%",
+            0,
         );
         self.gesture(&r, |p| {
             if let Some(m) = &mut p.music {
@@ -329,10 +334,7 @@ impl Viewer {
         } else {
             "Level of the camera's own sound in playback and exports."
         };
-        let r = style::row(ui, "Camera sound", about, |ui| {
-            ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(60.0);
-            ui.add(egui::Slider::new(&mut volume, 0.0..=200.0).suffix("%").fixed_decimals(0))
-        });
+        let r = style::slider_row(ui, "Camera sound", about, &mut volume, 0.0..=200.0, "%", 0);
         self.gesture(&r, |p| p.original_volume = volume / 100.0);
     }
 
