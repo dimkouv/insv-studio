@@ -61,6 +61,7 @@ audio: camera AAC + song → mix → audio output (the playback clock) | AAC enc
 A few details:
 
 - **Stitching.** The lens calibration stored by the camera is 2–3° off for video, so each clip is first calibrated from its own footage. The lenses are aligned for distant scenery and their brightness and colour are matched across the seam every frame. Where they still disagree, such as something close to the camera, one lens is shown instead of a ghost of both.
+- **Playback resolution.** VAAPI frames are copied from GPU memory to the CPU and back into wgpu, which costs more than decoding them. While playing, frames are halved first (VA-API video processing; a 2×2 mean in the software decoder's conversion), a quarter of the pixels to copy; when playback stops, the frame on screen is decoded again at full size. VideoToolbox frames reach Metal without copies and stay full size.
 - **Exports** are framed like the bright frame in the view. Sound is AAC-LC, 256 kbit/s, 48 kHz stereo, through the same mixer as playback.
 - **Lossless trimming** starts each cut on the keyframe at or before its start (every 2 s on the X5). Frames are bit-identical to the source, and the trailer is rebuilt with the motion and exposure data trimmed to match, so Insta360's software still opens the result.
 - **Edits** are saved next to the recording as `<file>.insv.segments`, or in `~/.local/share/insv-studio/projects/` when that folder is read-only: segments, transitions, music and keyframes.
