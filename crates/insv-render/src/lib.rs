@@ -273,9 +273,10 @@ pub struct Stabilizer {
 
 impl Stabilizer {
     pub fn new(file: &Insv, fps: f64) -> insv::Result<Option<Self>> {
+        use rayon::prelude::*;
         Ok(Motion::from_insv(file)?.map(|motion| {
             let levels = Smoothing::ALL
-                .iter()
+                .par_iter()
                 .map(|s| {
                     let sigma = s.sigma_s() * fps;
                     (motion.smoothed_heading(sigma), motion.smoothed_orientation(sigma))
@@ -332,10 +333,12 @@ impl Scene {
         self.lenses = lens_uniforms(&self.calibration, fit);
     }
 
-    /// Scene with the seam calibrated from the footage (takes ~0.5 s).
+    /// Scene with the seam calibrated from the footage (a few tenths of a
+    /// second, alongside reading the motion data).
     pub fn calibrated(file: &Arc<Insv>) -> anyhow::Result<Self> {
-        let mut scene = Self::new(file)?;
-        if let Some(fit) = calibrate::fit(file)? {
+        let (scene, fit) = rayon::join(|| Self::new(file), || calibrate::fit(file));
+        let mut scene = scene?;
+        if let Some(fit) = fit? {
             scene.set_seam_fit(&fit);
         }
         Ok(scene)
