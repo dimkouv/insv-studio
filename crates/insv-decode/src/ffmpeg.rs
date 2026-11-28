@@ -810,6 +810,33 @@ mod tests {
         }
     }
 
+    /// Stepping faster than frames arrive (an arrow key held down) seeks again
+    /// to frames the decoder has just decoded or is decoding: each must show.
+    #[test]
+    fn seeking_again_to_a_decoded_frame_shows_it() {
+        let Some(file) = sample() else { return };
+        let reference = fingerprints(&file, 0, ff::vaapi_device().is_some(), 0..11);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut player = Player::new(file).unwrap();
+            let mut shown = Vec::new();
+            player.seek(5);
+            shown.push(player.next().unwrap().unwrap());
+            player.seek(5);
+            shown.push(player.next().unwrap().unwrap());
+            for target in 6..=10 {
+                player.seek(target);
+            }
+            shown.push(player.next().unwrap().unwrap());
+            let _ = tx.send(shown.iter().map(|f| (f.index, fingerprint(&f.lenses[0]))).collect::<Vec<_>>());
+        });
+        let shown = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("a seek never delivered its frame");
+        assert_eq!(shown.iter().map(|s| s.0).collect::<Vec<_>>(), [5, 5, 10]);
+        for (index, print) in shown {
+            assert!(print == reference[index], "frame {index} differs");
+        }
+    }
+
     /// Frames come out at the playback resolution while playing, and full
     /// size while paused.
     #[test]
