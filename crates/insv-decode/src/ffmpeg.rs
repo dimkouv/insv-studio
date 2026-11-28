@@ -166,7 +166,12 @@ struct Scaler {
     surfaces: BufferRef,
     /// Size of the frames it halves.
     source: (c_int, c_int),
+    /// Frames in a row it failed to halve.
+    failures: u32,
 }
+
+/// Failures in a row after which a decoder stops halving frames.
+const SCALING_ATTEMPTS: u32 = 8;
 
 // SAFETY: VA-API calls on one display are thread-safe; each scaler's
 // context is only used by the decoder that owns it.
@@ -181,6 +186,7 @@ impl Scaler {
             context: VA_INVALID,
             surfaces: ff::vaapi_surfaces(device, w, h, 0)?,
             source: (width, height),
+            failures: 0,
         };
         // SAFETY: a valid display and out-pointers; `Drop` releases what was made.
         unsafe {
@@ -519,13 +525,17 @@ impl Decoder {
         self.backend = if format == F::AV_PIX_FMT_VAAPI { Backend::Vaapi } else { Backend::Software };
         match format {
             F::AV_PIX_FMT_VAAPI => {
-                let src = if half { self.halved_on_gpu(src) } else { src };
-                let mut dst = self.nv12_frame(src.width as usize, src.height as usize)?;
-                if !download_mapped(&src, &mut dst) {
-                    // SAFETY: valid frames; `dst` is allocated as NV12 of the same size.
-                    check("av_hwframe_transfer_data", unsafe { sys::av_hwframe_transfer_data(dst.as_mut_ptr(), src.as_ptr(), 0) })?;
+                if half {
+                    match self.halved_on_gpu(&src).map(|halved| self.download(&halved)) {
+                        Some(Ok(frame)) => {
+                            self.note_scaling(Ok(()));
+                            return Ok(frame);
+                        }
+                        Some(Err(e)) => self.note_scaling(Err(e)),
+                        None => {}
+                    }
                 }
-                Ok(Frame(dst))
+                self.download(&src)
             }
             F::AV_PIX_FMT_YUVJ420P | F::AV_PIX_FMT_YUV420P => {
                 if !(plane_ok(0, w) && plane_ok(1, cw) && plane_ok(2, cw)) {
@@ -541,9 +551,19 @@ impl Decoder {
         }
     }
 
-    /// `src` (a VAAPI surface) halved by the GPU, or as it is if the driver
-    /// can't scale it.
-    fn halved_on_gpu(&mut self, src: ff::Frame) -> ff::Frame {
+    /// Copies the VAAPI surface `src` into an NV12 frame in system memory.
+    fn download(&mut self, src: &ff::Frame) -> Result<Frame> {
+        let mut dst = self.nv12_frame(src.width as usize, src.height as usize)?;
+        if !download_mapped(src, &mut dst) {
+            // SAFETY: valid frames; `dst` is allocated as NV12 of the same size.
+            check("av_hwframe_transfer_data", unsafe { sys::av_hwframe_transfer_data(dst.as_mut_ptr(), src.as_ptr(), 0) })?;
+        }
+        Ok(Frame(dst))
+    }
+
+    /// `src` (a VAAPI surface) being halved by the GPU, or `None` if it can't
+    /// be (the frame is then shown full size).
+    fn halved_on_gpu(&mut self, src: &ff::Frame) -> Option<ff::Frame> {
         let size = (src.width, src.height);
         if matches!(&self.scaling, Scaling::Ready(s) if s.source != size) {
             self.scaling = Scaling::Untried;
@@ -558,14 +578,26 @@ impl Decoder {
                 None => Scaling::Unavailable,
             };
         }
-        let Scaling::Ready(scaler) = &self.scaling else { return src };
-        match scaler.scale(&src) {
-            Ok(halved) => halved,
-            Err(e) => {
-                eprintln!("scaling video on the GPU failed, so the preview stays at full resolution: {e}");
-                self.scaling = Scaling::Unavailable;
-                src
-            }
+        let Scaling::Ready(scaler) = &self.scaling else { return None };
+        scaler.scale(src).map_err(|e| self.note_scaling(Err(e))).ok()
+    }
+
+    /// Notes how halving a frame went. The GPU can fail a job now and then
+    /// (busy with an export, say): that frame is then shown full size, and
+    /// after several failures in a row the preview stays full size.
+    fn note_scaling(&mut self, result: Result<()>) {
+        let Scaling::Ready(scaler) = &mut self.scaling else { return };
+        let Err(e) = result else {
+            scaler.failures = 0;
+            return;
+        };
+        scaler.failures += 1;
+        if scaler.failures == 1 {
+            eprintln!("halving a frame on the GPU failed, so it's shown at full resolution: {e}");
+        }
+        if scaler.failures == SCALING_ATTEMPTS {
+            eprintln!("halving frames on the GPU keeps failing, so the preview stays at full resolution");
+            self.scaling = Scaling::Unavailable;
         }
     }
 }
