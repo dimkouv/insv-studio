@@ -382,14 +382,20 @@ impl Viewer {
                 ui,
                 "Zoom",
                 "Field of view: how wide the view is. Lower zooms in, higher shows more of the scene. The mouse wheel also zooms.",
-                egui::Slider::new(&mut self.view.fov, range).suffix("°").fixed_decimals(0),
+                &mut self.view.fov,
+                range,
+                "°",
+                0,
             );
         }
         style::slider_row(
             ui,
             "Tilt",
             "Rotates the picture around the viewing direction, e.g. to tilt it on purpose or straighten a slanted horizon by hand.",
-            egui::Slider::new(&mut self.view.roll, -180.0..=180.0).suffix("°").fixed_decimals(0),
+            &mut self.view.roll,
+            -180.0..=180.0,
+            "°",
+            0,
         );
         style::row(ui, "Frame", "The shape of exported videos; the bright area in the view is what they show. (R)", |ui| {
             style::segmented(
@@ -448,12 +454,7 @@ impl Viewer {
         );
         if self.filter != Filter::None {
             let mut percent = self.filter_strength * 100.0;
-            style::slider_row(
-                ui,
-                "Strength",
-                "Blend between the original colours (0%) and the full look (100%).",
-                egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%").fixed_decimals(0),
-            );
+            style::slider_row(ui, "Strength", "Blend between the original colours (0%) and the full look (100%).", &mut percent, 0.0..=100.0, "%", 0);
             self.filter_strength = percent / 100.0;
         }
     }

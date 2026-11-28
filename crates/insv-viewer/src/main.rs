@@ -16,6 +16,7 @@ mod jobs;
 mod lane;
 mod music;
 mod open;
+mod prefs;
 mod render;
 mod snapshot;
 mod style;
@@ -51,6 +52,10 @@ fn keys(text: &str) -> String {
         text.replace("⇧⌘", "Ctrl+Shift+").replace("⌘Z", "Ctrl+Z").replace('⌘', "Ctrl").replace('⌥', "Alt").replace('⇧', "Shift+")
     }
 }
+
+/// The sidebar's width when first shown, and the widths it can be dragged to.
+const SIDEBAR_WIDTH: f32 = 330.0;
+const SIDEBAR_WIDTHS: std::ops::RangeInclusive<f32> = 280.0..=520.0;
 
 /// Without audio output, let the clock run at most this many frames ahead of
 /// the decoder before slowing playback down to decoder speed.
@@ -232,6 +237,8 @@ struct Viewer {
     ui_test: Option<UiTest>,
     /// Whether the controls sidebar is shown.
     sidebar: bool,
+    /// Its width, as last set by the user (kept between runs).
+    sidebar_width: f32,
     /// Performance overlay in the viewport corner.
     show_stats: bool,
     /// Width / height of the view on screen (for export framing).
@@ -324,6 +331,7 @@ impl Viewer {
             error: None,
             ui_test: UiTest::from_env(),
             sidebar: true,
+            sidebar_width: prefs::sidebar_width().map_or(SIDEBAR_WIDTH, |w| w.clamp(*SIDEBAR_WIDTHS.start(), *SIDEBAR_WIDTHS.end())),
             show_stats: false,
             viewport_aspect: 16.0 / 9.0,
             request: None,
@@ -893,12 +901,18 @@ impl eframe::App for Viewer {
             self.sequence_timeline(ui);
         });
         if self.sidebar {
-            egui::Panel::right("sidebar")
+            let panel = egui::Panel::right("sidebar")
                 .frame(bar(16, 0))
                 .resizable(true)
-                .default_size(330.0)
-                .size_range(280.0..=520.0)
-                .show(ui, |ui| self.sidebar(ui));
+                .default_size(self.sidebar_width)
+                .size_range(SIDEBAR_WIDTHS)
+                .show(ui, |ui| style::column(ui, |ui| self.sidebar(ui)));
+            // Remember a new width once the user lets go of the edge.
+            let width = panel.response.rect.width();
+            if (width - self.sidebar_width).abs() >= 1.0 && !ctx.input(|i| i.pointer.any_down()) {
+                self.sidebar_width = width;
+                prefs::set_sidebar_width(width);
+            }
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(style::BG)).show(ui, |ui| self.viewport(ui));
         self.handle_dropped_files(&ctx);

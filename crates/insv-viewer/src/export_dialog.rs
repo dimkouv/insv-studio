@@ -394,12 +394,7 @@ const TRANSITIONS: [(Transition, &str, &str); 3] = [
 pub fn transition_rows(ui: &mut egui::Ui, (kind, seconds): &mut (Transition, f32)) {
     style::combo_row(ui, "transition", "Transition", "How one segment gives way to the next.", kind, &TRANSITIONS);
     if *kind != Transition::Cut {
-        style::slider_row(
-            ui,
-            "Duration",
-            "Length of each transition. Short segments limit it to half their length.",
-            egui::Slider::new(seconds, 0.2..=2.0).suffix(" s").fixed_decimals(1),
-        );
+        style::slider_row(ui, "Duration", "Length of each transition. Short segments limit it to half their length.", seconds, 0.2..=2.0, " s", 1);
     }
 }
 
