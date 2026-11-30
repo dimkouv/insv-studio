@@ -19,7 +19,7 @@ cargo test --workspace         # tests that need footage use ./sample.insv when 
 packaging/linux/install.sh     # optional: install your build with a launcher entry and the .insv file type
 ```
 
-FFmpeg 6.1 (Ubuntu 24.04) and newer work. The same code builds on macOS, with VideoToolbox, Metal and CoreAudio instead of VAAPI, Vulkan and ALSA.
+FFmpeg 6.1 (Ubuntu 24.04) and newer work. The same code builds on macOS, with VideoToolbox, Metal and CoreAudio instead of VAAPI, Vulkan and ALSA; there it needs only Rust and the Xcode command-line tools (`xcode-select --install`), no FFmpeg.
 
 CI checks formatting (`cargo fmt --all --check`), runs the tests, and fails on any `cargo clippy --workspace --all-targets -- -D warnings` warning.
 
@@ -32,11 +32,17 @@ The AppImage is built on Ubuntu 22.04 so it runs on distributions from 2022 on. 
 
 Both write to `dist/`. Every download (FFmpeg, rustup, linuxdeploy) is pinned and checked against a SHA-256 hash.
 
+## The macOS app
+
+`packaging/macos/build.sh` builds `INSV Studio.app`, universal (Apple silicon and Intel) for macOS 11 and newer, with both programs inside (`Contents/MacOS/insv-studio` and `Contents/MacOS/insv`), and zips it to `dist/INSV_Studio-<version>-macos.zip`. It needs both Rust targets (`rustup target add aarch64-apple-darwin x86_64-apple-darwin`); `TARGETS=aarch64-apple-darwin` builds a quicker single-architecture app. The binaries use only system frameworks, so nothing is bundled.
+
+The app is signed ad hoc, not with a Developer ID, and isn't notarized, so a copy downloaded with a browser has to be allowed once in System Settings → Privacy & Security; `install.sh` downloads with curl, which doesn't quarantine the app.
+
 ## Branches and releases
 
-Work happens on `develop`. Every push to `main` publishes a GitHub release with the AppImage and its `SHA256SUMS` (`.github/workflows/release.yml`). The release uses the version in `Cargo.toml` if it hasn't been released yet, otherwise the next patch version after the latest release. To make a minor or major release, raise the version in `Cargo.toml` first.
+Work happens on `develop`. Every push to `main` publishes a GitHub release with the AppImage, the macOS app and their `SHA256SUMS` (`.github/workflows/release.yml`). The release uses the version in `Cargo.toml` if it hasn't been released yet, otherwise the next patch version after the latest release. To make a minor or major release, raise the version in `Cargo.toml` first. Release builds are stamped with the release's version (`INSV_VERSION`); builds from source report the one in `Cargo.toml`, so raise it after each release too.
 
-`install.sh` installs or updates the AppImage from the latest release. To test it against another location, set `INSV_STUDIO_RELEASE_URL` to a directory that serves an AppImage and `SHA256SUMS`.
+`install.sh` installs or updates the AppImage (Linux) or the app (macOS) from the latest release. To test it against another location, set `INSV_STUDIO_RELEASE_URL` to a directory that serves the downloads and `SHA256SUMS` (a `file://` URL works); on macOS, `INSV_STUDIO_APPS` changes where the app goes.
 
 ## Code layout
 

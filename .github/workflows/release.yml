@@ -1,9 +1,10 @@
 name: Release
 
-# Every push to main publishes a release with the AppImage. Its version is
-# the one in Cargo.toml if that hasn't been released yet, otherwise the next
-# patch version after the latest release (0.0.1 → 0.0.2). Bump the version
-# in Cargo.toml for a minor or major release.
+# Every push to main publishes a release with the Linux AppImage and the
+# macOS app. Its version is the one in Cargo.toml if that hasn't been
+# released yet, otherwise the next patch version after the latest release
+# (0.0.1 → 0.0.2). Bump the version in Cargo.toml for a minor or major
+# release, and after each release, so builds from source report it.
 
 on:
   push:
@@ -58,21 +59,38 @@ jobs:
           key: ffmpeg-${{ hashFiles('packaging/appimage/build.sh') }}
       - name: Build
         run: packaging/appimage/build.sh
-      - name: Checksums
-        run: |
-          cd dist
-          test -f "INSV_Studio-$INSV_VERSION-x86_64.AppImage"
-          sha256sum *.AppImage > SHA256SUMS
-          cat SHA256SUMS
+      - run: test -f "dist/INSV_Studio-$INSV_VERSION-x86_64.AppImage"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: appimage
-          path: dist/*
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+  macos:
+    name: Build the macOS app
+    needs: version
+    runs-on: macos-15
+    env:
+      INSV_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      # Universal (Apple silicon and Intel), ad-hoc signed; checks its own version.
+      - name: Build
+        run: packaging/macos/build.sh
+      - run: test -f "dist/INSV_Studio-$INSV_VERSION-macos.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos
+          path: dist/*.zip
           if-no-files-found: error
 
   publish:
     name: Publish the release
-    needs: [version, appimage]
+    needs: [version, appimage, macos]
     runs-on: ubuntu-24.04
     # Only this job, which runs no build tools, can write to the repository.
     permissions:
@@ -80,8 +98,15 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: appimage
+          # Every artifact of this run: the AppImage and the macOS zip.
+          merge-multiple: true
           path: dist
+      # One list for both downloads; install.sh picks its line by name.
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum *.AppImage *.zip > SHA256SUMS
+          cat SHA256SUMS
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -93,7 +118,9 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sh
           \`\`\`
 
-          or download the AppImage below, make it executable (\`chmod +x\`) and run it."
-          gh release create "v$VERSION" dist/*.AppImage dist/SHA256SUMS \
+          on Linux or macOS, or download the app below: the AppImage for Linux (make it executable with \`chmod +x\` and run
+          it), or the zip for macOS 11 or newer (open it, move INSV Studio to Applications, and the first time allow it in
+          System Settings → Privacy & Security, since it isn't notarized)."
+          gh release create "v$VERSION" dist/*.AppImage dist/*.zip dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "INSV Studio $VERSION" --notes "$notes" --generate-notes --latest
