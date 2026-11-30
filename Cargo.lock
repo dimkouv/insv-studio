@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "insv"
-version = "0.0.1"
+version = "0.0.3"
 dependencies = [
  "memmap2",
  "thiserror 2.0.21",
@@ -1440,7 +1440,7 @@ dependencies = [
 
 [[package]]
 name = "insv-audio"
-version = "0.0.1"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "cpal",
@@ -1450,7 +1450,7 @@ dependencies = [
 
 [[package]]
 name = "insv-cli"
-version = "0.0.1"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1465,7 +1465,7 @@ dependencies = [
 
 [[package]]
 name = "insv-decode"
-version = "0.0.1"
+version = "0.0.3"
 dependencies = [
  "insv",
  "insv-ffmpeg",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "insv-export"
-version = "0.0.1"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "image",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "insv-ffmpeg"
-version = "0.0.1"
+version = "0.0.3"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "insv-render"
-version = "0.0.1"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1516,7 +1516,7 @@ dependencies = [
 
 [[package]]
 name = "insv-viewer"
-version = "0.0.1"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "bytemuck",

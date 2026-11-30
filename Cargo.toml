@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/insv", "crates/insv-cli", "crates/insv-decode", "crates/insv-render", "crates/insv-viewer", "crates/insv-export", "crates/insv-audio", "crates/insv-ffmpeg"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.3"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/dimkouv/insv-studio"
