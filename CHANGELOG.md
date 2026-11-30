@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- macOS: INSV Studio is released as a universal app (Apple silicon and Intel) for macOS 11 and newer, using the
+  Mac's own video hardware (VideoToolbox) and Metal. `install.sh` installs it in `~/Applications`, with the
+  `insv-studio` and `insv` commands; the zip on the releases page works too (allow it once in System Settings, as it
+  isn't notarized).
+- Builds from source report the current version (0.0.3) instead of 0.0.1.
 - Keyframes: pin the view (direction, zoom, depth and tilt) to moments of the recording, and playback and every
   export move smoothly between them. Add one with K or the button next to the play controls, then change the view
   to reframe it. Moves are smooth (easing out and in, flowing through keyframes in between, never overshooting),

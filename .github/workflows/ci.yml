@@ -40,7 +40,7 @@ jobs:
       - name: Shell scripts
         run: |
           sh -n install.sh
-          for f in packaging/appimage/build.sh packaging/appimage/build-local.sh packaging/linux/install.sh; do bash -n "$f"; done
+          for f in packaging/appimage/build.sh packaging/appimage/build-local.sh packaging/linux/install.sh packaging/macos/build.sh; do bash -n "$f"; done
 
   macos:
     name: macOS
@@ -53,3 +53,4 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo build --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      - run: plutil -lint packaging/macos/Info.plist
