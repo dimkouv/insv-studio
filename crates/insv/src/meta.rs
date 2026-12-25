@@ -3,7 +3,7 @@
 
 use crate::{
     Result,
-    calib::Calibration,
+    calib::{Calibration, Crop},
     pb::{self, Value},
 };
 
@@ -27,7 +27,10 @@ pub struct Metadata {
     pub offset: Option<String>,
     /// Omnidirectional calibration string (field 54).
     pub calibration_raw: Option<String>,
+    /// The same, parsed, for the part of the sensor in the video.
     pub calibration: Option<Calibration>,
+    /// The part of the sensor in the video.
+    pub crop: Option<Crop>,
 }
 
 const DEFAULT_IMU_RANGE: (f64, f64) = (32.0, 2000.0);
@@ -46,7 +49,16 @@ impl Metadata {
         let imu_range = sub(65).and_then(|r| Some((pb::get(&r, 1)?.as_u64()? as f64, pb::get(&r, 2)?.as_u64()? as f64))).unwrap_or(DEFAULT_IMU_RANGE);
 
         let calibration_raw = s(54).or_else(|| s(56));
-        let calibration = calibration_raw.as_deref().and_then(Calibration::parse);
+        let crop = sub(27).and_then(|r| {
+            let v = |n| pb::get(&r, n).and_then(|v| v.as_u64());
+            // Offsets may be negative (sign-extended varints).
+            let offset = |n| v(n).unwrap_or(0) as i64 as f64;
+            Some(Crop { source: (v(1)? as f64, v(2)? as f64), size: (v(3)? as f64, v(4)? as f64), offset: (offset(5), offset(6)) })
+        });
+        let calibration = calibration_raw.as_deref().and_then(Calibration::parse).map(|c| match &crop {
+            Some(crop) => c.cropped(crop),
+            None => c,
+        });
 
         Ok(Self {
             serial: s(1).unwrap_or_default(),
@@ -63,6 +75,7 @@ impl Metadata {
             offset: s(5),
             calibration_raw,
             calibration,
+            crop,
         })
     }
 }

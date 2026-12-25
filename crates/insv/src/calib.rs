@@ -33,8 +33,20 @@ pub struct Lens {
     pub translation_m: Vec3,
     pub k: Vec3,
     pub p: [f64; 2],
-    /// Width/height of one lens image at sensor resolution.
+    /// Width/height of the part of the sensor the video shows, in the
+    /// calibration's pixels (see [`Calibration::cropped`]).
     pub sensor_size: f64,
+}
+
+/// The part of the sensor a video mode records (metadata field 27), in pixels
+/// of a `source`-sized image of one lens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Crop {
+    pub source: (f64, f64),
+    pub size: (f64, f64),
+    /// Offset of the crop from the centre. Always 0 in the footage seen so
+    /// far, where the image circle shows that the crop is centred.
+    pub offset: (f64, f64),
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +77,24 @@ impl Calibration {
             }
         };
         Some(Self { lenses: [lens(0), lens(1)] })
+    }
+
+    /// The calibration for video that shows only `crop` of each lens's sensor
+    /// image. Unchanged if the crop makes no sense (only square ones do, as
+    /// the lens images are).
+    pub fn cropped(mut self, crop: &Crop) -> Self {
+        let Crop { source, size, offset } = *crop;
+        let inside = |source: f64, size: f64, offset: f64| size > 0.0 && size >= source * 0.25 && size / 2.0 + offset.abs() <= source / 2.0;
+        if source.0 != source.1 || size.0 != size.1 || !inside(source.0, size.0, offset.0) || !inside(source.1, size.1, offset.1) {
+            return self;
+        }
+        for l in &mut self.lenses {
+            let scale = l.sensor_size / source.0;
+            l.cx -= ((source.0 - size.0) / 2.0 + offset.0) * scale;
+            l.cy -= ((source.1 - size.1) / 2.0 + offset.1) * scale;
+            l.sensor_size = size.0 * scale;
+        }
+        self
     }
 }
 
@@ -143,5 +173,23 @@ mod tests {
             assert!((r - expected).abs() < 2.0, "radius {r} vs {expected}");
         }
         assert_eq!(c.lenses[1].cx, 8058.660 - 5376.0);
+    }
+
+    #[test]
+    fn crops_keep_the_middle_of_the_sensor() {
+        let full = Calibration::parse(X5).unwrap();
+        let crop = |source: f64, size: f64| Crop { source: (source, source), size: (size, size), offset: (0.0, 0.0) };
+        // Given in the calibration's pixels, or in others.
+        for c in [crop(5376.0, 5312.0), crop(2688.0, 2656.0)] {
+            let cropped = full.clone().cropped(&c);
+            for (l, f) in cropped.lenses.iter().zip(&full.lenses) {
+                assert_eq!((l.sensor_size, l.cx, l.cy), (5312.0, f.cx - 32.0, f.cy - 32.0));
+                assert_eq!((l.fx, l.fy), (f.fx, f.fy));
+            }
+        }
+        // Nonsense leaves the calibration alone.
+        for c in [crop(5376.0, 6000.0), crop(5376.0, 0.0), crop(0.0, 0.0), Crop { size: (5312.0, 2988.0), ..crop(5376.0, 5312.0) }] {
+            assert_eq!(full.clone().cropped(&c).lenses[0].sensor_size, 5376.0, "{c:?}");
+        }
     }
 }

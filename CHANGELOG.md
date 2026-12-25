@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Playback no longer freezes on a computer that decodes slower than the recording plays: it skips ahead and keeps
+  showing frames, and says so once, also when the CPU is doing the decoding (#13).
+- The lenses are stitched with the part of the sensor the recording's video mode uses, read from its metadata, instead
+  of assuming all of it. When the lenses can't be lined up from the picture, the editor says so (#13).
+- `insv inspect` prints the sensor crop, and the Performance overlay whether the GPU or the CPU decodes.
 - macOS: INSV Studio is released as a universal app (Apple silicon and Intel) for macOS 11 and newer, using the
   Mac's own video hardware (VideoToolbox) and Metal. `install.sh` installs it in `~/Applications`, with the
   `insv-studio` and `insv` commands; the zip on the releases page works too (allow it once in System Settings, as it

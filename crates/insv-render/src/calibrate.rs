@@ -1,12 +1,11 @@
 //! Seam calibration from the footage itself.
 //!
-//! The camera's lens calibration doesn't line the two lenses up in video:
-//! measured on X5 clips, lens 1 has to look ~2.3° further across the seam
-//! (and up to ~1.4° sideways, varying around the ring) to see what lens 0
-//! sees, which doubles or smears everything along the seam. The pattern
-//! (the same on every clip of a camera) is a focal-scale error of ~2.6% plus
-//! a small rotation and principal-point offset of lens 1, consistent with
-//! video using a slightly different sensor crop than the stored calibration.
+//! The camera's lens calibration doesn't quite line the two lenses up in
+//! video, which doubles or smears everything along the seam: measured on X5
+//! clips, lens 1 is off by a small rotation (up to ~2.6°) and principal-point
+//! offset, the same on every clip of a camera. (The scale is right once the
+//! sensor crop of the video mode is applied, see `Calibration::cropped`; the
+//! fit only has to correct it by up to ~0.3%.)
 //!
 //! The fit: decode a few keyframes spread over the clip, measure in sectors
 //! around the overlap ring where lens 1 must look to match lens 0 (ZNCC
@@ -140,6 +139,10 @@ const SECTORS: usize = 36;
 const FRAMES: usize = 6;
 /// Sectors matching worse than this (1 − ZNCC) are left out.
 const RELIABLE: f64 = 0.35;
+/// A fit leaving more than this (degrees) matched the wrong things: good ones
+/// leave up to 1.0° on X5 clips, and on calibrations made wrong on purpose
+/// the fits that came out left 1.4° or more.
+const MAX_RESIDUAL_DEG: f64 = 1.25;
 
 /// 1 − ZNCC between lens 0 at seam directions and lens 1 looking `offset`
 /// (dβ, dφ, degrees) further, over one sector; `None` when untextured.
@@ -227,8 +230,9 @@ fn offset_between(frame: &SeamFrame, original: &(Lens, Mat3), corrected: &(Lens,
     (db, dp)
 }
 
-/// Fits the seam correction for `file`. `None` if the clip has too little
-/// texture along the seam to tell.
+/// Fits the seam correction for `file`. `None` if the lenses can't be matched:
+/// the clip has too little texture along the seam, or its calibration is too
+/// far off.
 pub fn fit(file: &Arc<Insv>) -> Result<Option<SeamFit>> {
     let calib = file.meta.calibration.clone().ok_or_else(|| anyhow::anyhow!("no lens calibration"))?;
     let track = file.video_tracks().next().ok_or_else(|| anyhow::anyhow!("no video track"))?;
@@ -314,7 +318,7 @@ pub fn fit(file: &Arc<Insv>) -> Result<Option<SeamFit>> {
             })
             .collect();
     }
-    let sane = p[3].abs() < 0.1 && p[..3].iter().all(|r| r.abs() < 5.0) && p[4..].iter().all(|c| c.abs() < 150.0);
+    let sane = rms < MAX_RESIDUAL_DEG && p[3].abs() < 0.1 && p[..3].iter().all(|r| r.abs() < 5.0) && p[4..].iter().all(|c| c.abs() < 150.0);
     Ok(sane.then(|| SeamFit { residual_deg: rms, samples: measurements.len(), ..SeamFit::from_params(&p) }))
 }
 
@@ -363,8 +367,8 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sample.insv");
         let Ok(file) = Insv::open(path) else { return };
         let fit = fit(&Arc::new(file)).unwrap().expect("enough texture");
-        // Measured on several X5 clips: ~2.6% focal scale (split over both lenses: ~1.3%).
-        assert!((0.008..0.02).contains(&fit.scale), "{fit:?}");
+        // The sensor crop from the metadata leaves next to no focal-scale error.
+        assert!(fit.scale.abs() < 0.005, "{fit:?}");
         assert!(fit.residual_deg < 0.5, "{fit:?}");
     }
 }
