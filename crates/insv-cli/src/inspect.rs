@@ -38,6 +38,9 @@ pub fn run(path: &Path, raw_meta: bool) -> Result<()> {
     }
 
     println!("\nCalibration");
+    if let Some(c) = &m.crop {
+        println!("  video shows {}x{} of the sensor's {}x{}, offset {:?}", c.size.0, c.size.1, c.source.0, c.source.1, c.offset);
+    }
     match &m.calibration {
         Some(c) => {
             for (i, l) in c.lenses.iter().enumerate() {

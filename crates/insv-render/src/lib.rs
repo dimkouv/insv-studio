@@ -298,6 +298,8 @@ pub struct Scene {
     calibration: Calibration,
     seam: [[f32; 4]; 4],
     pub stabilizer: Option<Stabilizer>,
+    /// Whether the lenses were lined up from the footage (see [`calibrate::fit`]).
+    pub seam_fitted: bool,
     /// Square lens image size in pixels.
     pub lens_size: u32,
     pub fps: f64,
@@ -323,6 +325,7 @@ impl Scene {
             calibration: calib.clone(),
             seam,
             stabilizer: Stabilizer::new(file, fps)?,
+            seam_fitted: false,
             lens_size: track.width,
             fps,
         })
@@ -331,6 +334,7 @@ impl Scene {
     /// Uses a seam calibration fitted to this file (see [`calibrate::fit`]).
     pub fn set_seam_fit(&mut self, fit: &calibrate::SeamFit) {
         self.lenses = lens_uniforms(&self.calibration, fit);
+        self.seam_fitted = true;
     }
 
     /// Scene with the seam calibrated from the footage (a few tenths of a

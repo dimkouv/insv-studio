@@ -21,7 +21,7 @@ fn main() {
                 f.samples,
                 start.elapsed().as_secs_f64()
             ),
-            None => println!("{name}: no fit (too little texture along the seam)"),
+            None => println!("{name}: no fit (too little texture along the seam, or the calibration is too far off)"),
         }
     }
 }

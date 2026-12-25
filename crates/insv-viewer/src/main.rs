@@ -70,6 +70,14 @@ const PHOTO_WIDE: (u32, u32) = (3840, 2160);
 /// the decoder before slowing playback down to decoder speed.
 const MAX_CLOCK_LEAD: f64 = 3.0;
 
+/// The lenses couldn't be lined up from the footage.
+const SEAM_NOTICE: &str = "The two lenses couldn't be lined up from this recording's picture, so the seam between them may show. \
+     That's normal when there's little detail along the seam; if the picture is clearly broken there, please report it with your camera model.";
+/// Decoding is slower than the clip, on the CPU or in hardware.
+const SLOW_CPU_NOTICE: &str = "Playback skips ahead because this computer decodes the video on the CPU, which is too slow for this recording. \
+     A VAAPI driver for your graphics card makes it smooth: see Troubleshooting in the README. Exports aren't affected.";
+const SLOW_GPU_NOTICE: &str = "Playback skips ahead because this computer can't decode this recording in real time. Exports aren't affected.";
+
 /// Shown in `--version` and the window title.
 use insv::VERSION;
 /// Desktop application ID (matches the .desktop file and icon names).
@@ -258,6 +266,10 @@ struct Viewer {
     stats: Stats,
     upload_us: Arc<AtomicU32>,
     error: Option<String>,
+    /// Things worth knowing about this recording or computer, shown until dismissed.
+    notices: Vec<&'static str>,
+    /// Whether slow decoding has been reported (once per recording).
+    reported_slow: bool,
     ui_test: Option<UiTest>,
     /// Whether the controls sidebar is shown.
     sidebar: bool,
@@ -320,6 +332,7 @@ impl Viewer {
         let layout = (u64::MAX, Layout::new(&[], Default::default(), 0));
 
         let view = View::NORMAL;
+        let notices = if scene.seam_fitted { vec![] } else { vec![SEAM_NOTICE] };
         let mut viewer = Self {
             file: file.clone(),
             lanes: vec![lane],
@@ -355,6 +368,8 @@ impl Viewer {
             stats: Stats::default(),
             upload_us: Arc::default(),
             error: None,
+            notices,
+            reported_slow: false,
             ui_test: UiTest::from_env(),
             sidebar: true,
             sidebar_width: prefs::sidebar_width().map_or(SIDEBAR_WIDTH, |w| w.clamp(*SIDEBAR_WIDTHS.start(), *SIDEBAR_WIDTHS.end())),
@@ -702,12 +717,30 @@ impl Viewer {
         let stopped = self.playing && !playing;
         self.playing = playing;
         for lane in &mut self.lanes {
-            lane.player.set_playing(playing);
+            lane.set_playing(playing);
             if stopped {
                 lane.sharpen();
             }
         }
+        if stopped {
+            self.show_play_position();
+        }
         self.restart_audio();
+    }
+
+    /// Paused with the picture behind the clock (decoding was too slow): shows
+    /// the frame the clock is at.
+    fn show_play_position(&mut self) {
+        match self.mode {
+            Mode::Clip if self.lanes[0].lags(self.clock as usize) => self.seek(self.clock as usize),
+            Mode::Sequence if self.layout.1.total > 0 => {
+                let of = self.layout.1.frame((self.sequence_clock as usize).min(self.layout.1.total - 1));
+                if self.lanes.get(of.clip % 2).is_some_and(|l| l.lags(of.frame)) {
+                    self.seek_sequence(self.sequence_clock);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn set_playback_resolution(&mut self, resolution: Resolution) {
@@ -787,6 +820,13 @@ impl Viewer {
             }
             Mode::Sequence => self.advance_sequence(),
         }
+        if !self.reported_slow
+            && let Some(lane) = self.lanes.iter().find(|l| l.too_slow())
+        {
+            self.reported_slow = true;
+            let hardware = lane.current.as_ref().is_none_or(|f| f.hardware);
+            self.notices.push(if hardware { SLOW_GPU_NOTICE } else { SLOW_CPU_NOTICE });
+        }
         if self.playing {
             self.start_waiting_audio();
         }
@@ -818,8 +858,8 @@ impl Viewer {
         }
         if layout.ranges.len() > 1 && self.lanes.len() < 2 {
             match Lane::new(self.file.clone(), self.playback) {
-                Ok(lane) => {
-                    lane.player.set_playing(self.playing);
+                Ok(mut lane) => {
+                    lane.set_playing(self.playing);
                     self.lanes.push(lane);
                 }
                 Err(e) => {
@@ -1000,19 +1040,23 @@ impl Viewer {
         }
         self.keyframe_badge(ui, rect);
 
-        if let Some(e) = self.error.clone() {
+        // Errors first, then notices, one at a time.
+        let banner = match (&self.error, self.notices.first()) {
+            (Some(e), _) => Some((e.clone(), Color32::from_rgb(90, 28, 28))),
+            (None, Some(n)) => Some((n.to_string(), Color32::from_rgb(74, 56, 20))),
+            (None, None) => None,
+        };
+        if let Some((text, fill)) = banner {
             egui::Area::new(egui::Id::unique("error banner"))
                 .fixed_pos(rect.left_top() + egui::vec2(12.0, 12.0))
                 .order(egui::Order::Foreground)
                 .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style()).fill(Color32::from_rgb(90, 28, 28)).show(ui, |ui| {
-                        ui.set_max_width(rect.width() - 48.0);
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(&e).color(Color32::WHITE)).wrap());
-                            if ui.button("Dismiss").clicked() {
-                                self.error = None;
-                            }
-                        });
+                    egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
+                        ui.set_max_width((rect.width() - 48.0).min(620.0));
+                        ui.add(egui::Label::new(egui::RichText::new(&text).color(Color32::WHITE)).wrap());
+                        if ui.button("Dismiss").clicked() && self.error.take().is_none() {
+                            self.notices.remove(0);
+                        }
                     });
                 });
         }
@@ -1074,16 +1118,20 @@ impl Viewer {
     /// "Stats for nerds" in the viewport's bottom-right corner.
     fn paint_stats(&self, ui: &egui::Ui, area: egui::Rect) {
         let upload = self.upload_us.load(Ordering::Relaxed) as f32 / 1000.0;
-        let size = self.lanes[0].current.as_ref().map_or(0, |f| f.lenses[0].plane_size(0).0);
-        let text =
-            format!("video  {:5.1} fps\ndecode {:5.1} ms\nupload {:5.1} ms\nlens   {size:5} px", self.stats.video_fps, self.stats.decode_ms, upload);
+        let current = self.lanes[0].current.as_ref();
+        let size = current.map_or(0, |f| f.lenses[0].plane_size(0).0);
+        let decoder = if current.is_none_or(|f| f.hardware) { "GPU" } else { "CPU" };
+        let text = format!(
+            "video  {:5.1} fps\ndecode {:5.1} ms {decoder}\nupload {:5.1} ms\nlens   {size:5} px",
+            self.stats.video_fps, self.stats.decode_ms, upload
+        );
         let galley = ui.painter().layout_no_wrap(text, egui::FontId::monospace(11.0), Color32::from_white_alpha(200));
         let pad = egui::vec2(6.0, 4.0);
         let rect = egui::Rect::from_min_size(area.right_bottom() - galley.size() - pad * 2.0 - egui::vec2(8.0, 8.0), galley.size() + pad * 2.0);
         ui.painter().rect_filled(rect, 4.0, Color32::from_black_alpha(140));
         ui.painter().galley(rect.min + pad, galley, Color32::WHITE);
         ui.interact(rect, ui.scope_id().with("stats"), Sense::hover()).on_hover_text(
-            "Stats for nerds: frames shown per second, time to decode both lenses of a frame, time to hand it to the GPU (≈0 with zero-copy), and the size of the lens images.",
+            "Stats for nerds: frames shown per second, time to decode both lenses of a frame (and whether the GPU or the CPU does it), time to hand it to the GPU (≈0 with zero-copy), and the size of the lens images.",
         );
     }
 }

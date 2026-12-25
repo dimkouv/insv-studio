@@ -45,6 +45,8 @@ pub struct DecodedFrame {
     pub lenses: [Frame; 2],
     /// The size the lenses came out at.
     pub resolution: Resolution,
+    /// Whether the hardware decoded it, rather than the CPU.
+    pub hardware: bool,
     /// Wall time spent decoding this frame pair (and any seek pre-roll).
     pub decode_time: Duration,
 }
@@ -281,12 +283,23 @@ impl DecodeLoop {
             let frame = self.collect(index, if playing { playback } else { Resolution::Full }).map(|lenses| {
                 let full = lenses[0].plane_size(0).0 >= self.tracks[0].width as usize;
                 let resolution = if full { Resolution::Full } else { Resolution::Half };
-                DecodedFrame { generation, index, lenses, resolution, decode_time: submitted.elapsed() }
+                DecodedFrame { generation, index, lenses, resolution, hardware: self.hardware(), decode_time: submitted.elapsed() }
             });
             if self.frames.send(frame).is_err() {
                 return;
             }
         }
+    }
+
+    /// VideoToolbox is only used with hardware decoding.
+    #[cfg(target_os = "macos")]
+    fn hardware(&self) -> bool {
+        true
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn hardware(&self) -> bool {
+        self.decoders.iter().all(|d| d.backend() == crate::Backend::Vaapi)
     }
 
     /// Submits sample `i` of both lenses to the hardware decoder.
